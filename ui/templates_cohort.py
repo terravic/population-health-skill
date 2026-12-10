@@ -1,10 +1,10 @@
 """
 Surface 2: Cohort Comparison Card.
 Displays side-by-side metric comparison tiles for the selected cohort vs. population baseline:
-- Median Cost ($13,900 vs $9,080 | +53.1%)
-- Mean Clinical HCC (0.93 vs 1.10 | -15.5% Paradox)
-- COPD Prevalence (14.2% vs 8.2% | +73.2%)
-- Environmental Risk Index (0.88 vs 0.42 | +109.5%)
+- Median Cost ($12,465 vs $9,080 | +37.3%)
+- Mean Clinical HCC (0.96 vs 1.10 | -12.6% Paradox)
+- COPD Prevalence (16.7% vs 8.2% | +103.8%)
+- Environmental Risk Index (0.88 vs 0.42 | +110.5%)
 - Primary Action: [Generate Intervention]
 """
 
@@ -24,30 +24,74 @@ from ui.a2ui_catalog import (
 )
 
 
+def _safe_pct_delta(value: float, baseline: float) -> float:
+    return ((value - baseline) / baseline) * 100 if baseline else 0.0
+
+
 def get_cohort_comparison_surface(
-    cohort_title: str = "Florida High-Risk Corridor (Age 40–50)",
-    cohort_zips: str = "33010, 33142 (Miami-Dade / Hialeah)",
-    cohort_n: int = 261,
-    cohort_cost: float = 13900.0,
+    cohort_title: str = "Florida High-Risk Corridor (Age 40-50)",
+    cohort_zips: str = "33010, 33142",
+    cohort_n: int = 365,
+    cohort_cost: float = 12465.14,
     baseline_cost: float = 9080.0,
-    cohort_hcc: float = 0.93,
+    cohort_hcc: float = 0.96,
     baseline_hcc: float = 1.10,
-    cohort_copd: float = 0.142,
+    cohort_copd: float = 0.167,
     baseline_copd: float = 0.082,
     cohort_risk: float = 0.88,
     baseline_risk: float = 0.42,
     state: str = "FL",
-    age_min: int = 40,
-    age_max: int = 50
+    age_min: Optional[int] = 40,
+    age_max: Optional[int] = 50
 ) -> List[Dict[str, Any]]:
     """Builds A2UI v0.8 message array for Surface 2 (Cohort Comparison Card)."""
     surface_id = "cohort-comparison"
     root_id = "cohort_root"
 
-    cost_delta = ((cohort_cost - baseline_cost) / baseline_cost) * 100
-    hcc_delta = ((cohort_hcc - baseline_hcc) / baseline_hcc) * 100
-    copd_delta = ((cohort_copd - baseline_copd) / baseline_copd) * 100
-    risk_delta = ((cohort_risk - baseline_risk) / baseline_risk) * 100
+    cost_delta = _safe_pct_delta(cohort_cost, baseline_cost)
+    hcc_delta = _safe_pct_delta(cohort_hcc, baseline_hcc)
+    copd_delta = _safe_pct_delta(cohort_copd, baseline_copd)
+    risk_delta = _safe_pct_delta(cohort_risk, baseline_risk)
+
+    cost_diff = cohort_cost - baseline_cost
+    cost_diff_str = f"+${cost_diff:,.0f}" if cost_diff >= 0 else f"-${abs(cost_diff):,.0f}"
+    cost_badge = f"{'▲ +' if cost_delta >= 0 else '▼ '}{cost_delta:.1f}% ({cost_diff_str}/mbr)"
+    hcc_note = "Unpriced Risk Paradox" if (cost_delta > 0 and hcc_delta < 0) else "vs. Baseline Clinical Risk"
+    hcc_badge = f"{'▲ +' if hcc_delta >= 0 else '▼ '}{hcc_delta:.1f}% ({hcc_note})"
+    copd_badge = f"{'▲ +' if copd_delta >= 0 else '▼ '}{copd_delta:.1f}% Relative Prevalence"
+    risk_badge = f"{'▲ +' if risk_delta >= 0 else '▼ '}{risk_delta:.1f}% vs. Reference Benchmark"
+
+    is_paradox = cost_delta > 0 and hcc_delta < 0
+    paradox_title = "Actuarial Paradox Detected" if is_paradox else "Cohort Cost vs. Clinical Risk Profile"
+    cost_phrase = f"{abs(cost_delta):.1f}% {'higher' if cost_delta >= 0 else 'lower'} median medical costs"
+    hcc_phrase = f"{abs(hcc_delta):.1f}% {'lower' if hcc_delta < 0 else 'higher'} CMS-HCC clinical risk score"
+    paradox_body_1 = (
+        f"Members in this cohort (N={cohort_n:,}) exhibit {cost_phrase} "
+        f"(${cohort_cost:,.0f} vs ${baseline_cost:,.0f}) alongside a {hcc_phrase} "
+        f"({cohort_hcc:.2f} vs {baseline_hcc:.2f})."
+    )
+    if is_paradox:
+        paradox_body_2 = (
+            f"Root Cause: Elevated non-clinical environmental risk ({cohort_risk:.2f} vs {baseline_risk:.2f} benchmark) "
+            "combined with structural access barriers drives uncaptured utilization above CMS-HCC risk predictions."
+        )
+    else:
+        paradox_body_2 = (
+            f"Environmental Exposure Context: Cohort composite environmental risk is {cohort_risk:.2f} "
+            f"(benchmark {baseline_risk:.2f}) with COPD prevalence at {cohort_copd*100:.1f}%."
+        )
+
+    age_suffix = f"{age_min}_{age_max}" if (age_min is not None and age_max is not None) else "ALL"
+    btn_context: Dict[str, Any] = {
+        "cohort_id": f"{state}_{age_suffix}",
+        "state": state,
+        "cohort_cost": cohort_cost,
+        "unpriced_liability": round(max(0.0, cost_diff), 2),
+    }
+    if age_min is not None:
+        btn_context["age_min"] = age_min
+    if age_max is not None:
+        btn_context["age_max"] = age_max
 
     components = [
         # Root Layout
@@ -84,13 +128,13 @@ def get_cohort_comparison_surface(
         make_column("tile_cost", ["cost_label", "cost_comp_val", "cost_delta_badge"]),
         make_text("cost_label", "Median Incurred Claims Cost", usage_hint="caption"),
         make_text("cost_comp_val", f"${cohort_cost:,.0f} vs ${baseline_cost:,.0f}", usage_hint="h3"),
-        make_text("cost_delta_badge", f"▲ +{cost_delta:.1f}% (+${cohort_cost - baseline_cost:,.0f}/mbr)", usage_hint="callout"),
+        make_text("cost_delta_badge", cost_badge, usage_hint="callout"),
 
         # Tile 2: Clinical HCC Score
         make_column("tile_hcc", ["hcc_label", "hcc_comp_val", "hcc_delta_badge"]),
         make_text("hcc_label", "Average Clinical HCC Risk Score", usage_hint="caption"),
         make_text("hcc_comp_val", f"{cohort_hcc:.2f} vs {baseline_hcc:.2f}", usage_hint="h3"),
-        make_text("hcc_delta_badge", f"▼ {hcc_delta:.1f}% (Unpriced Risk Paradox)", usage_hint="callout"),
+        make_text("hcc_delta_badge", hcc_badge, usage_hint="callout"),
 
         # Row 2: COPD Prevalence & Environmental Risk
         make_row("m_row_2", ["tile_copd", "tile_env"], distribution="spaceEvenly"),
@@ -99,28 +143,20 @@ def get_cohort_comparison_surface(
         make_column("tile_copd", ["copd_label", "copd_comp_val", "copd_delta_badge"]),
         make_text("copd_label", "COPD / Chronic Respiratory Rate", usage_hint="caption"),
         make_text("copd_comp_val", f"{cohort_copd*100:.1f}% vs {baseline_copd*100:.1f}%", usage_hint="h3"),
-        make_text("copd_delta_badge", f"▲ +{copd_delta:.1f}% Relative Prevalence", usage_hint="callout"),
+        make_text("copd_delta_badge", copd_badge, usage_hint="callout"),
 
         # Tile 4: Environmental Risk Index
         make_column("tile_env", ["env_label", "env_comp_val", "env_delta_badge"]),
         make_text("env_label", "Composite Environmental Risk Index", usage_hint="caption"),
         make_text("env_comp_val", f"{cohort_risk:.2f} vs {baseline_risk:.2f}", usage_hint="h3"),
-        make_text("env_delta_badge", f"▲ +{risk_delta:.1f}% Above Normal Baseline", usage_hint="callout"),
+        make_text("env_delta_badge", risk_badge, usage_hint="callout"),
 
         # Paradox Insight Callout Card
         make_card("paradox_insight_card", "paradox_col", elevation=1),
         make_column("paradox_col", ["p_title", "p_body_1", "p_body_2"]),
-        make_text("p_title", "Actuarial Paradox Detected", usage_hint="h3"),
-        make_text(
-            "p_body_1",
-            "Members in this cohort exhibit 53.1% higher median medical costs despite having a 15.5% lower CMS-HCC clinical risk score.",
-            usage_hint="body"
-        ),
-        make_text(
-            "p_body_2",
-            "Root Cause: High microclimate particulate exposure (AQI PM2.5 > 135) combined with structural transit barriers causes frequent unmanaged respiratory exacerbations and avoidable emergency room utilization.",
-            usage_hint="body"
-        ),
+        make_text("p_title", paradox_title, usage_hint="h3"),
+        make_text("p_body_1", paradox_body_1, usage_hint="body"),
+        make_text("p_body_2", paradox_body_2, usage_hint="body"),
 
         # Cohort Action Card
         make_card("cohort_action_card", "c_act_col", elevation=1),
@@ -133,14 +169,7 @@ def get_cohort_comparison_surface(
             "btn_gen_intervention",
             "btn_gen_txt",
             action_name="generate_intervention",
-            action_context={
-                "cohort_id": f"{state}_{age_min}_{age_max}",
-                "state": state,
-                "age_min": age_min,
-                "age_max": age_max,
-                "cohort_cost": cohort_cost,
-                "unpriced_liability": cohort_cost - baseline_cost
-            },
+            action_context=btn_context,
             primary=True
         ),
         make_text("btn_gen_txt", "Generate Tailored Interventions (PIE Engine)", usage_hint="body"),

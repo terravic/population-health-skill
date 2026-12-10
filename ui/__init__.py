@@ -29,6 +29,7 @@ from ui.vega_specs import (
     get_cohort_comparison_vega_spec,
     get_cost_vs_hcc_scatter_spec
 )
+from ui.canvas_app import generate_canvas_html
 
 __all__ = [
     "begin_rendering",
@@ -45,5 +46,6 @@ __all__ = [
     "render_hitl_approval_a2ui",
     "get_us_choropleth_vega_spec",
     "get_cohort_comparison_vega_spec",
-    "get_cost_vs_hcc_scatter_spec"
+    "get_cost_vs_hcc_scatter_spec",
+    "generate_canvas_html"
 ]

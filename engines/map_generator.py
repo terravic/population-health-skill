@@ -7,21 +7,12 @@ Generates:
 """
 
 import json
-import math
 import os
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-import matplotlib.patches as patches
-from matplotlib.patches import Polygon
-from matplotlib.collections import PatchCollection
-import matplotlib.colors as mcolors
 import numpy as np
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 DATA_DIR = os.path.join(BASE_DIR, "data")
-os.makedirs(ASSETS_DIR, exist_ok=True)
 
 STATE_NAME_TO_CODE = {
     'Alabama': 'AL', 'Alaska': 'AK', 'Arizona': 'AZ', 'Arkansas': 'AR', 'California': 'CA',
@@ -76,37 +67,50 @@ COLOR_RAMP = [
     (0.88, "#bd0026"),  # Very High (0.88 - 0.94)
     (1.00, "#800026")   # Extreme Hotspots (0.95 - 1.00)
 ]
-CMAP = mcolors.LinearSegmentedColormap.from_list("population_health_geo_risk", [(pos, col) for pos, col in COLOR_RAMP])
+def _get_matplotlib():
+    """Lazily imports matplotlib with headless Agg backend to avoid import-time overhead."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.colors as mcolors
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Polygon
+
+    cmap = mcolors.LinearSegmentedColormap.from_list(
+        "population_health_geo_risk", [(pos, col) for pos, col in COLOR_RAMP]
+    )
+    return matplotlib, plt, Polygon, mcolors, cmap
 
 
-def get_state_risk_data():
-    """Load or fallback state risk scores from synthetic_geo_pdi.json."""
-    geo_path = os.path.join(DATA_DIR, "synthetic_geo_pdi.json")
-    if os.path.exists(geo_path):
-        try:
-            with open(geo_path) as f:
-                data = json.load(f)
-            st_map = {}
-            for item in data:
-                st = item["state"]
-                r = item["composite_environmental_risk"]
-                st_map.setdefault(st, []).append(r)
-            return {st: float(np.mean(vals)) for st, vals in st_map.items()}
-        except Exception:
-            pass
-    return DEFAULT_STATE_RISKS
+def get_state_risk_data(data_dir: str = DATA_DIR):
+    """Load state risk scores from synthetic_geo_pdi.json; fail closed on malformed JSON."""
+    geo_path = os.path.join(data_dir, "synthetic_geo_pdi.json")
+    if not os.path.exists(geo_path):
+        return DEFAULT_STATE_RISKS.copy()
+
+    with open(geo_path, encoding="utf-8") as f:
+        data = json.load(f)
+
+    st_map = {}
+    for item in data:
+        st = item["state"]
+        r = item["composite_environmental_risk"]
+        st_map.setdefault(st, []).append(r)
+    return {st: float(np.mean(vals)) for st, vals in st_map.items()}
 
 
 def render_us_risk_heatmap(output_path=None):
     """Renders a true geographic US Risk Heat Map using geographic state polygons."""
+    matplotlib, plt, Polygon, mcolors, cmap = _get_matplotlib()
+
     if output_path is None:
         output_path = os.path.join(ASSETS_DIR, "us_risk_heatmap.png")
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
     geojson_path = os.path.join(DATA_DIR, "us-states.json")
     if not os.path.exists(geojson_path):
         raise FileNotFoundError(f"Missing required geojson file: {geojson_path}")
 
-    with open(geojson_path) as f:
+    with open(geojson_path, encoding="utf-8") as f:
         geo_data = json.load(f)
 
     state_risks = get_state_risk_data()
@@ -123,7 +127,7 @@ def render_us_risk_heatmap(output_path=None):
         name = feature["properties"]["name"]
         code = STATE_NAME_TO_CODE.get(name, "")
         risk_val = state_risks.get(code, 0.35)
-        color = CMAP(risk_val)
+        color = cmap(risk_val)
         is_key_hotspot = code in ["FL", "CA", "TX", "OH"]
         edge_color = "#ffffff" if is_key_hotspot else "#334155"
         line_width = 1.8 if is_key_hotspot else 0.8
@@ -273,7 +277,7 @@ def render_us_risk_heatmap(output_path=None):
     # Horizontal Colorbar at the bottom
     norm = mcolors.Normalize(vmin=0.0, vmax=1.0)
     cbar_ax = fig.add_axes([0.22, 0.08, 0.56, 0.035])
-    cb = matplotlib.colorbar.ColorbarBase(cbar_ax, cmap=CMAP, norm=norm, orientation='horizontal')
+    cb = matplotlib.colorbar.ColorbarBase(cbar_ax, cmap=cmap, norm=norm, orientation='horizontal')
     cb.set_ticks([0.15, 0.45, 0.65, 0.85, 0.95])
     cb.set_ticklabels([
         "Low (0.0-0.34)\n[VT, NH, MN, CO]",
@@ -302,8 +306,10 @@ def render_us_risk_heatmap(output_path=None):
 
 def render_regional_hotspots(output_path=None):
     """Renders 4-panel regional zoom comparison chart (FL, CA, TX, OH)."""
+    _, plt, _, _, _ = _get_matplotlib()
     if output_path is None:
         output_path = os.path.join(ASSETS_DIR, "regional_hotspots.png")
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
     fig, axes = plt.subplots(2, 2, figsize=(12, 8), facecolor="#0b1120")
     fig.suptitle("Population Health Regional Hot-Spot Analysis — Top 4 High-Liability Corridors", fontsize=15, fontweight="bold", color="#f8fafc", y=0.98)

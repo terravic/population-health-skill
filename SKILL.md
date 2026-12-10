@@ -3,7 +3,7 @@ name: population-health-skill
 description: >-
   Interactive conversational Population Health Skill using A2UI v0.8.
   Features a continuous US Risk Heat Map, cohort drill-down comparisons, deterministic fact-checking,
-  and actionable pricing and clinical intervention generation for Gemini Enterprise App, Spark, and Antigravity.
+  and actionable pricing and clinical intervention generation for Gemini Enterprise, ADK, and A2UI v0.8 harnesses.
 tags:
   - population-health
   - healthcare
@@ -21,14 +21,14 @@ tags:
 
 This skill implements an **interactive, conversational "Looker-style" executive dashboard** based on the Google Health Population Health framework. It uses **A2UI v0.8 (Agent-to-User Interface)** to render interactive UI cards, a USA Risk Heat Map, dynamic cohort comparisons, and automated clinical/pricing intervention generators.
 
-All data is **100% self-contained and local** (in-memory SQLite + synthetic JSON). No cloud dependencies, GCP credentials, BigQuery datasets, or external APIs are required.
+All backend data and analytics are **100% local** (in-memory SQLite + synthetic JSON + local GeoJSON/PNG assets). No cloud dependencies, GCP credentials, BigQuery datasets, or external backend APIs are required. *(Browser HTML previews load Tailwind CSS and Chart.js from public CDNs.)*
 
 --------------------------------------------------------------------------------
 
 ## 1. Overview & Capabilities
 
 - **Surface 1: Executive Overview & US Risk Heat Map** (`executive-dashboard`): Looker-style multi-tile dashboard displaying population baseline KPIs, high-resolution US environmental risk map, and top regional hot spots.
-- **Surface 2: Cohort Comparison Card** (`cohort-comparison`): Side-by-side metric comparison tiles highlighting the actuarial paradox (e.g., Florida age 40–50 cohort having 53% higher claims costs despite 15% lower clinical HCC risk scores).
+- **Surface 2: Cohort Comparison Card** (`cohort-comparison`): Side-by-side metric comparison tiles highlighting the actuarial paradox (e.g., Florida age 40–50 cohort having 37.3% higher claims costs despite 12.6% lower clinical HCC risk scores).
 - **Surface 3: Actionable Interventions Card** (`actionable-interventions`): Dual-persona intervention recommendations (Actuarial Pricing renewal loadings and Clinical Operations proactive respiratory care) with 100% deterministic fact-checking and AutoRater scorecards.
 - **Surface 4: Actuarial Data Scientist Staging & Approval Card** (`actuarial-hitl-approval`): PQA/PEA candidate proxy validation (r=0.33, r=0.31) with interactive Human-in-the-Loop (HITL) approval buttons.
 
@@ -92,8 +92,8 @@ hitl_a2ui_json = enrich_res["a2ui_payload"]
 
 ## 4. UI Rendering Directives (Canvas Native & A2UI)
 
-### Mode A: Gemini Enterprise App / Spark Canvas (Primary Native UI)
-In **Gemini Enterprise App & Spark**, interactive UI elements, maps, and Chart.js graphs render directly inside the **Canvas** panel (sandboxed iframe).
+### Mode A: Interactive Canvas HTML (Primary Native UI)
+In **Gemini Enterprise Canvas** and compatible HTML preview panels, interactive UI elements, maps, and Chart.js graphs render directly inside a sandboxed **Canvas** iframe.
 
 When the user asks to view the dashboard, analyze cohorts, view charts/maps, or generate interventions:
 1. Provide a concise executive text summary in chat.

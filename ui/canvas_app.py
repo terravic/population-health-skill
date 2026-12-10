@@ -1,77 +1,111 @@
 #!/usr/bin/env python3
 """
-Canvas HTML Application Generator for Gemini Enterprise App / Spark.
-Builds a 100% self-contained native HTML5/CSS3/JavaScript web application
-that renders directly in Gemini Canvas (sandboxed iframe) and local web servers.
-Features Looker-style Light/Slate UI, Chart.js line & bar graphs, embedded
-USA Risk Heat Map, interactive multi-filtering, dual-persona interventions,
-and Human-in-the-Loop actuarial staging.
+Canvas HTML Application Generator for Interactive Population Health UI.
+Builds a self-contained HTML5/CSS3/JavaScript web application that renders directly
+in sandboxed HTML Canvas panels and modern web browsers (loads Tailwind CSS and
+Chart.js from public CDNs; all datasets and map imagery are embedded locally).
 """
 
 import base64
+import html as html_lib
 import json
 import os
 import sys
+from typing import Any, Optional
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from engines.mock_database import get_database
+from engines.mock_database import MockDatabase, get_database
+from engines.mock_pie import MockPIEEngine
+
+
+def _safe_json_for_script(obj: Any) -> str:
+    """Serializes JSON safely for embedding inside an HTML <script> tag."""
+    return (
+        json.dumps(obj, separators=(",", ":"))
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def get_image_base64(rel_path: str, base_dir: str = BASE_DIR) -> str:
     """Reads an image file and returns a base64 data URI."""
     full_path = os.path.join(base_dir, rel_path)
-    if os.path.exists(full_path):
+    if os.path.isfile(full_path):
         with open(full_path, "rb") as f:
             encoded = base64.b64encode(f.read()).decode("utf-8")
             return f"data:image/png;base64,{encoded}"
     return ""
 
 
-def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
+def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = None) -> str:
     """
-    Generates a 100% self-contained HTML/CSS/JS document that works seamlessly
-    inside Gemini Enterprise Spark Canvas, Antigravity, and any web browser.
+    Generates an interactive HTML/CSS/JS document that renders inside Gemini Enterprise
+    Canvas, A2UI preview panes, and any modern web browser.
     """
-    db = get_database()
+    db = db if db is not None else get_database()
     baseline = db.get_baseline_stats_dict()
+    base_cost = float(baseline.get("total_cost", 9080.0))
+    base_hcc = float(baseline.get("hcc_score", 1.10))
+    base_copd = float(baseline.get("copd_prevalence", 0.082))
+    base_risk = float(baseline.get("composite_risk", 0.42))
+
     state_aggs = db.get_state_aggregates()
-    monthly_trends = db.get_longitudinal_monthly_trends("FL")
-    age_gradients = db.get_age_gradient_data("FL")
+    state_agg_map = {r["state"]: r for r in state_aggs}
+    all_summary = db.get_cohort_summary(state=None, age_min=None, age_max=None)
+    total_lives = int(all_summary["cohort_n"])
+    active_states_count = len(state_aggs)
 
-    # Format data for client-side Chart.js
-    s_names = [r["state"] for r in state_aggs]
-    s_costs = [r["median_cost"] for r in state_aggs]
-    s_risks = [r["mean_risk"] for r in state_aggs]
-    s_aqis = [r["mean_aqi"] for r in state_aggs]
+    fl_summary = db.get_cohort_summary(state="FL", age_min=40, age_max=50)
+    pie = MockPIEEngine(db=db)
+    fl_intv = pie.generate_interventions(cohort_summary=fl_summary, state="FL", age_min=40, age_max=50)
 
-    # Pre-encode local images as Base64 data URIs so Canvas has zero external file path dependency
+    compact_members = db.get_compact_members()
+    monthly_trends_by_state = {
+        st: db.get_longitudinal_monthly_trends(st)
+        for st in ["ALL"] + compact_members["states"]
+    }
+    age_gradients_base = db.get_age_gradient_data(None)
+
+    fl_agg = state_agg_map.get("FL", {"mean_risk": 0.88, "mean_aqi": 135.5, "unpriced_gap": 1715.62})
+    ca_agg = state_agg_map.get("CA", {"mean_risk": 0.82, "mean_aqi": 132.1, "unpriced_gap": 0.0})
+    tx_agg = state_agg_map.get("TX", {"mean_risk": 0.83, "mean_aqi": 114.1, "unpriced_gap": 0.0})
+
+    fl_zips_str = html_lib.escape(", ".join(fl_summary.get("top_zips") or ["33010", "33142"]))
+    fl_loading = float(fl_summary["unpriced_liability"])
+    fl_margin_str = html_lib.escape(fl_intv["pricing_intervention"]["margin_protection"])
+
+    # Pre-encode local images as Base64 data URIs so Canvas has zero local file path dependency
     map_base64 = get_image_base64("assets/us_risk_heatmap.png", base_dir)
     hotspots_base64 = get_image_base64("assets/regional_hotspots.png", base_dir)
 
-    data_payload_json = json.dumps({
-        "baseline": baseline,
+    data_payload_json = _safe_json_for_script({
+        "baseline": {
+            "total_cost": base_cost,
+            "hcc_score": base_hcc,
+            "copd_prevalence": base_copd,
+            "composite_risk": base_risk,
+            "aqi_pm25": float(baseline.get("aqi_pm25", 52.5)),
+        },
+        "total_lives": total_lives,
+        "members": compact_members,
         "state_aggs": {
-            "states": s_names,
-            "costs": s_costs,
-            "risks": s_risks,
-            "aqis": s_aqis,
-            "raw": state_aggs
+            "states": [r["state"] for r in state_aggs],
+            "costs": [r["median_cost"] for r in state_aggs],
+            "risks": [r["mean_risk"] for r in state_aggs],
+            "aqis": [r["mean_aqi"] for r in state_aggs],
+            "raw": state_aggs,
         },
-        "monthly_trends": {
-            "months": monthly_trends["months"],
-            "costs": monthly_trends["cohort_claims_cost"],
-            "base_costs": monthly_trends["baseline_claims_cost"],
-            "aqi": monthly_trends["cohort_aqi"],
-            "base_aqi": monthly_trends["baseline_aqi"]
+        "monthly_trends_by_state": monthly_trends_by_state,
+        "age_gradients_base": {
+            "brackets": age_gradients_base["brackets"],
+            "base_costs": age_gradients_base["baseline_costs"],
         },
-        "age_gradients": {
-            "brackets": age_gradients["brackets"],
-            "costs": age_gradients["cohort_costs"],
-            "base_costs": age_gradients["baseline_costs"]
-        }
     })
 
     html = f"""<!DOCTYPE html>
@@ -177,7 +211,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
       border: 1px solid #bbf7d0;
     }}
     .dark .badge-pass {{
-      background-color: rgba(220, 38, 38, 0.2);
+      background-color: rgba(22, 163, 74, 0.2);
       color: #4ade80;
       border-color: rgba(22, 163, 74, 0.4);
     }}
@@ -245,28 +279,28 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="card-base p-4 rounded-2xl space-y-1">
           <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Monitored Lives</div>
-          <div class="text-2xl font-black text-slate-900 dark:text-white">50,000</div>
+          <div class="text-2xl font-black text-slate-900 dark:text-white">{total_lives:,}</div>
           <div class="text-xs text-slate-500 flex items-center gap-1 mt-1">
-            <span class="w-2 h-2 rounded-full bg-emerald-500 inline-block"></span> 15 States Active Coverage
+            <span class="w-2 h-2 rounded-full bg-emerald-500 inline-block"></span> {active_states_count} States Active Coverage
           </div>
         </div>
 
         <div class="card-base p-4 rounded-2xl space-y-1">
           <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Baseline Median Cost</div>
-          <div class="text-2xl font-black text-slate-900 dark:text-white">$9,080</div>
+          <div class="text-2xl font-black text-slate-900 dark:text-white">${base_cost:,.0f}</div>
           <div class="text-xs text-slate-500 mt-1">National annual incurred claims</div>
         </div>
 
         <div class="card-base p-4 rounded-2xl space-y-1">
           <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">CMS-HCC Risk Baseline</div>
-          <div class="text-2xl font-black text-slate-900 dark:text-white">1.10</div>
+          <div class="text-2xl font-black text-slate-900 dark:text-white">{base_hcc:.2f}</div>
           <div class="text-xs text-slate-500 mt-1">CMS clinical demographic baseline</div>
         </div>
 
         <div class="card-base p-4 rounded-2xl space-y-1 border-rose-200 dark:border-rose-900/50">
           <div class="text-[11px] font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400">Unpriced Risk Gap</div>
-          <div class="text-2xl font-black text-rose-600 dark:text-rose-400">+$6,400<span class="text-xs font-medium text-slate-400">/mbr</span></div>
-          <div class="text-xs text-slate-500 mt-1">Top-quartile environmental exposure</div>
+          <div class="text-2xl font-black text-rose-600 dark:text-rose-400">+${fl_loading:,.0f}<span class="text-xs font-medium text-slate-400">/mbr</span></div>
+          <div class="text-xs text-slate-500 mt-1">FL Age 40–50 paradox cohort (N={fl_summary['cohort_n']:,})</div>
         </div>
       </div>
 
@@ -299,50 +333,50 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
 
             <div class="space-y-3">
               <!-- Hot Spot 1 -->
-              <div class="p-3.5 rounded-xl bg-red-50/70 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 space-y-1">
+              <div onclick="drilldownCohort('FL', 40, 50)" class="cursor-pointer p-3.5 rounded-xl bg-red-50/70 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 space-y-1 hover:border-red-400 transition">
                 <div class="flex justify-between items-center">
                   <span class="font-bold text-xs text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                     <span class="w-2 h-2 rounded-full bg-red-500"></span> Florida Coast (FL)
                   </span>
-                  <span class="text-xs font-black text-red-600 dark:text-red-400">Risk: 0.88</span>
+                  <span class="text-xs font-black text-red-600 dark:text-red-400">Risk: {fl_agg['mean_risk']:.2f}</span>
                 </div>
                 <p class="text-[11px] text-slate-600 dark:text-slate-300">
-                  High PM2.5 & storm vulnerability in Miami-Dade (33010, 33142).
+                  High PM2.5 (AQI {fl_agg['mean_aqi']:.1f}) &amp; storm vulnerability in Miami-Dade ({fl_zips_str}).
                 </p>
                 <div class="text-[11px] font-bold text-red-700 dark:text-red-400 pt-0.5">
-                  Liability Gap: +$4,820/mbr
+                  FL 40–50 Liability Gap: +${fl_loading:,.0f}/mbr
                 </div>
               </div>
 
               <!-- Hot Spot 2 -->
-              <div class="p-3.5 rounded-xl bg-orange-50/70 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-900/50 space-y-1">
+              <div onclick="drilldownCohort('CA', 40, 50)" class="cursor-pointer p-3.5 rounded-xl bg-orange-50/70 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-900/50 space-y-1 hover:border-orange-400 transition">
                 <div class="flex justify-between items-center">
                   <span class="font-bold text-xs text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                     <span class="w-2 h-2 rounded-full bg-orange-500"></span> Central Valley (CA)
                   </span>
-                  <span class="text-xs font-black text-orange-600 dark:text-orange-400">Risk: 0.84</span>
+                  <span class="text-xs font-black text-orange-600 dark:text-orange-400">Risk: {ca_agg['mean_risk']:.2f}</span>
                 </div>
                 <p class="text-[11px] text-slate-600 dark:text-slate-300">
-                  Agricultural particulate burden in Fresno (93201, 93706).
+                  Agricultural particulate burden in Fresno (Mean AQI: {ca_agg['mean_aqi']:.1f}).
                 </p>
                 <div class="text-[11px] font-bold text-orange-700 dark:text-orange-400 pt-0.5">
-                  Liability Gap: +$3,720/mbr
+                  State Median Claims: ${ca_agg.get('median_cost', 8920):,.0f}/mbr
                 </div>
               </div>
 
               <!-- Hot Spot 3 -->
-              <div class="p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 space-y-1">
+              <div onclick="drilldownCohort('TX', 40, 50)" class="cursor-pointer p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 space-y-1 hover:border-amber-400 transition">
                 <div class="flex justify-between items-center">
                   <span class="font-bold text-xs text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                     <span class="w-2 h-2 rounded-full bg-amber-500"></span> Gulf Coast (TX)
                   </span>
-                  <span class="text-xs font-black text-amber-600 dark:text-amber-400">Risk: 0.81</span>
+                  <span class="text-xs font-black text-amber-600 dark:text-amber-400">Risk: {tx_agg['mean_risk']:.2f}</span>
                 </div>
                 <p class="text-[11px] text-slate-600 dark:text-slate-300">
-                  Industrial emissions corridor in Harris County (77012, 77502).
+                  Industrial emissions corridor in Harris County (Mean AQI: {tx_agg['mean_aqi']:.1f}).
                 </p>
                 <div class="text-[11px] font-bold text-amber-700 dark:text-amber-400 pt-0.5">
-                  Liability Gap: +$3,320/mbr
+                  State Median Claims: ${tx_agg.get('median_cost', 8783):,.0f}/mbr
                 </div>
               </div>
             </div>
@@ -399,7 +433,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
               <option value="IL">Illinois (IL)</option>
               <option value="PA">Pennsylvania (PA)</option>
               <option value="NY">New York (NY)</option>
-              <option value="WA">Washington (WA)</option>
+              <option value="MN">Minnesota (MN)</option>
               <option value="CO">Colorado (CO)</option>
               <option value="VT">Vermont (VT)</option>
               <option value="NH">New Hampshire (NH)</option>
@@ -446,26 +480,26 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
       <div class="grid grid-cols-2 md:grid-cols-5 gap-3">
         <div class="card-base p-3.5 rounded-xl">
           <div class="text-[10px] uppercase font-bold text-slate-400">Cohort Members</div>
-          <div id="cohort-mbr-count" class="text-xl font-black text-slate-900 dark:text-white mt-0.5">50,000</div>
-          <div id="cohort-mbr-sub" class="text-[10px] text-slate-500">100% of Monitored Lives</div>
+          <div id="cohort-mbr-count" class="text-xl font-black text-slate-900 dark:text-white mt-0.5">{total_lives:,}</div>
+          <div id="cohort-mbr-sub" class="text-[10px] text-slate-500">100.0% of Monitored Lives</div>
         </div>
 
         <div class="card-base p-3.5 rounded-xl">
           <div class="text-[10px] uppercase font-bold text-slate-400">Median Claims Cost</div>
-          <div id="cohort-cost-val" class="text-xl font-black text-slate-900 dark:text-white mt-0.5">$9,080</div>
-          <div id="cohort-cost-delta" class="text-[10px] font-bold text-slate-500">Baseline ($9,080)</div>
+          <div id="cohort-cost-val" class="text-xl font-black text-slate-900 dark:text-white mt-0.5">${all_summary['median_cost']:,.0f}</div>
+          <div id="cohort-cost-delta" class="text-[10px] font-bold text-slate-500">Baseline (${base_cost:,.0f})</div>
         </div>
 
         <div class="card-base p-3.5 rounded-xl">
           <div class="text-[10px] uppercase font-bold text-slate-400">Mean CMS-HCC Risk</div>
-          <div id="cohort-hcc-val" class="text-xl font-black text-slate-900 dark:text-white mt-0.5">1.10</div>
-          <div id="cohort-hcc-delta" class="text-[10px] font-bold text-slate-500">National Baseline</div>
+          <div id="cohort-hcc-val" class="text-xl font-black text-slate-900 dark:text-white mt-0.5">{all_summary['mean_hcc']:.2f}</div>
+          <div id="cohort-hcc-delta" class="text-[10px] font-bold text-slate-500">vs {base_hcc:.2f} Baseline</div>
         </div>
 
         <div class="card-base p-3.5 rounded-xl">
           <div class="text-[10px] uppercase font-bold text-slate-400">Avg Env. Risk Index</div>
-          <div id="cohort-env-val" class="text-xl font-black text-slate-900 dark:text-white mt-0.5">0.42</div>
-          <div id="cohort-env-delta" class="text-[10px] font-bold text-slate-500">AQI PM2.5: 48.5</div>
+          <div id="cohort-env-val" class="text-xl font-black text-slate-900 dark:text-white mt-0.5">{all_summary['composite_risk']:.2f}</div>
+          <div id="cohort-env-delta" class="text-[10px] font-bold text-slate-500">AQI PM2.5: {all_summary['mean_aqi']:.1f} (Ref: {base_risk:.2f})</div>
         </div>
 
         <div class="card-base p-3.5 rounded-xl col-span-2 md:col-span-1 border-rose-200 dark:border-rose-900/50">
@@ -555,10 +589,10 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
             <span class="text-xs px-2.5 py-0.5 rounded-full bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 font-bold uppercase border border-blue-200 dark:border-blue-800">
               Actuarial Cohort Drill-Down
             </span>
-            <span class="text-xs text-slate-500">Target Cohort: Florida (Age 40–50)</span>
+            <span id="deepdive-badge" class="text-xs text-slate-500">Target Cohort: FL (Age 40–50) | N={fl_summary['cohort_n']:,}</span>
           </div>
-          <h2 class="text-2xl font-black text-slate-900 dark:text-white mt-1.5">Florida High-Risk Cohort (Age 40–50) vs National Baseline</h2>
-          <p class="text-xs text-slate-500 mt-0.5">Demonstrating Non-Clinical Risk Divergence across Miami-Dade (33010, 33142)</p>
+          <h2 id="deepdive-title" class="text-2xl font-black text-slate-900 dark:text-white mt-1.5">FL Cohort (Age 40–50) vs National Baseline</h2>
+          <p id="deepdive-subtitle" class="text-xs text-slate-500 mt-0.5">Non-Clinical Risk Divergence across top ZIPs ({fl_zips_str})</p>
         </div>
         
         <div class="flex flex-wrap gap-2">
@@ -575,26 +609,26 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div class="card-base p-5 rounded-2xl space-y-2 border-l-4 border-l-red-500">
           <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Median Incurred Claims</div>
-          <div class="text-2xl font-black text-red-600 dark:text-red-400">$12,465</div>
-          <div class="text-xs text-slate-500">Baseline: $9,080 | <span class="font-bold text-red-600">&Delta; +37.3% Spike</span></div>
+          <div id="dd-cost-val" class="text-2xl font-black text-red-600 dark:text-red-400">${fl_summary['median_cost']:,.0f}</div>
+          <div id="dd-cost-sub" class="text-xs text-slate-500">Baseline: ${base_cost:,.0f} | <span class="font-bold text-red-600">&Delta; +{fl_summary['cost_delta_pct']:.1f}%</span></div>
         </div>
 
         <div class="card-base p-5 rounded-2xl space-y-2 border-l-4 border-l-emerald-500">
           <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">CMS-HCC Clinical Score</div>
-          <div class="text-2xl font-black text-emerald-600 dark:text-emerald-400">0.96</div>
-          <div class="text-xs text-slate-500">Baseline: 1.10 | <span class="font-bold text-emerald-600">&Delta; -12.6% Lower Risk</span></div>
+          <div id="dd-hcc-val" class="text-2xl font-black text-emerald-600 dark:text-emerald-400">{fl_summary['mean_hcc']:.2f}</div>
+          <div id="dd-hcc-sub" class="text-xs text-slate-500">Baseline: {base_hcc:.2f} | <span class="font-bold text-emerald-600">&Delta; {fl_summary['hcc_delta_pct']:.1f}%</span></div>
         </div>
 
         <div class="card-base p-5 rounded-2xl space-y-2 border-l-4 border-l-red-500">
           <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">COPD Disease Prevalence</div>
-          <div class="text-2xl font-black text-red-600 dark:text-red-400">16.7%</div>
-          <div class="text-xs text-slate-500">Baseline: 8.2% | <span class="font-bold text-red-600">&Delta; +103.8% Elevation</span></div>
+          <div id="dd-copd-val" class="text-2xl font-black text-red-600 dark:text-red-400">{fl_summary['copd_prevalence']*100:.1f}%</div>
+          <div id="dd-copd-sub" class="text-xs text-slate-500">Baseline: {base_copd*100:.1f}% | <span class="font-bold text-red-600">&Delta; +{fl_summary['copd_delta_pct']:.1f}%</span></div>
         </div>
 
         <div class="card-base p-5 rounded-2xl space-y-2 border-l-4 border-l-purple-500">
           <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Environmental Risk Index</div>
-          <div class="text-2xl font-black text-purple-600 dark:text-purple-400">0.88</div>
-          <div class="text-xs text-slate-500">Baseline: 0.42 | <span class="font-bold text-purple-600">&Delta; +110.5% Exposure</span></div>
+          <div id="dd-env-val" class="text-2xl font-black text-purple-600 dark:text-purple-400">{fl_summary['composite_risk']:.2f}</div>
+          <div id="dd-env-sub" class="text-xs text-slate-500">Ref Benchmark: {base_risk:.2f} | <span class="font-bold text-purple-600">&Delta; +{fl_summary['risk_delta_pct']:.1f}%</span></div>
         </div>
       </div>
 
@@ -602,10 +636,10 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
       <div class="card-base p-6 rounded-2xl space-y-3 bg-gradient-to-r from-red-50/50 via-white to-orange-50/50 dark:from-red-950/20 dark:via-slate-900 dark:to-orange-950/20 border-red-200 dark:border-red-900/40">
         <div class="flex items-center gap-2">
           <span class="w-3 h-3 rounded-full bg-red-600 animate-pulse"></span>
-          <h3 class="text-base font-bold text-red-700 dark:text-red-400">Actuarial Paradox Discovered</h3>
+          <h3 id="dd-paradox-heading" class="text-base font-bold text-red-700 dark:text-red-400">Actuarial Paradox Discovered</h3>
         </div>
-        <p class="text-xs md:text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-          Members in this Florida cohort (Age 40–50) generate <strong class="text-red-600 dark:text-red-400">+$3,385/member higher claims costs (+37.3%)</strong> despite exhibiting a <strong class="text-emerald-600 dark:text-emerald-400">12.6% lower CMS-HCC clinical risk score</strong>. Standard clinical risk adjustment severely underprices this cohort by failing to account for heavy particulate exposure (EPA PM2.5 AQI: 86.4) and severe public transit barriers.
+        <p id="dd-paradox-body" class="text-xs md:text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
+          Members in this FL cohort (Age 40–50, N={fl_summary['cohort_n']:,}) generate <strong class="text-red-600 dark:text-red-400">+${fl_loading:,.0f}/member higher claims costs (+{fl_summary['cost_delta_pct']:.1f}%)</strong> despite exhibiting a <strong class="text-emerald-600 dark:text-emerald-400">{abs(fl_summary['hcc_delta_pct']):.1f}% lower CMS-HCC clinical risk score</strong>. Standard clinical risk adjustment underprices this cohort by failing to account for heavy particulate exposure (EPA PM2.5 AQI: {fl_summary['mean_aqi']:.1f}) and structural transit barriers.
         </p>
       </div>
     </main>
@@ -622,7 +656,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
             <span class="text-xs text-slate-500">Deterministic Fact-Checked Generation</span>
           </div>
           <h2 class="text-2xl font-black text-slate-900 dark:text-white mt-1.5">Actionable Clinical & Pricing Interventions</h2>
-          <p class="text-xs text-slate-500 mt-0.5">Florida High-Risk Cohort (Age 40–50) &bull; Verified Grounding 100%</p>
+          <p id="intv-cohort-subtitle" class="text-xs text-slate-500 mt-0.5">FL Cohort (Age 40–50) &bull; Verified Grounding 100%</p>
         </div>
         
         <div class="flex flex-wrap gap-2">
@@ -649,22 +683,22 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
             </span>
           </div>
 
-          <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-            Apply a calibrated non-clinical environmental risk surcharge to commercial group renewals in high-exposure ZIP codes to close the $3.2M unpriced liability gap.
+          <p id="intv-pricing-summary" class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            Apply a calibrated non-clinical environmental risk surcharge to commercial group renewals in high-exposure ZIP codes to close the {fl_margin_str} unpriced liability gap.
           </p>
 
           <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 space-y-2">
             <div class="flex justify-between text-xs font-semibold">
               <span class="text-slate-500">Recommended Rate Adjustment:</span>
-              <span class="font-bold text-slate-900 dark:text-white">+$6,400 / member / yr</span>
+              <span id="intv-loading-val" class="font-bold text-slate-900 dark:text-white">+${fl_loading:,.0f} / member / yr</span>
             </div>
             <div class="flex justify-between text-xs font-semibold">
               <span class="text-slate-500">Target ZIP Codes:</span>
-              <span class="font-bold text-slate-900 dark:text-white">33010, 33142 (Miami-Dade)</span>
+              <span id="intv-zips-val" class="font-bold text-slate-900 dark:text-white">{fl_zips_str}</span>
             </div>
             <div class="flex justify-between text-xs font-semibold">
               <span class="text-slate-500">Portfolio Margin Protection:</span>
-              <span class="font-bold text-emerald-600 dark:text-emerald-400">$3.2 Million</span>
+              <span id="intv-margin-val" class="font-bold text-emerald-600 dark:text-emerald-400">{fl_margin_str}</span>
             </div>
           </div>
         </div>
@@ -681,14 +715,14 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
             </span>
           </div>
 
-          <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-            Deploy proactive smart sensor nebulizer kits and schedule preventative respiratory telehealth reviews for all 365 identified members before peak summer AQI spikes.
+          <p id="intv-clinical-summary" class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            Deploy proactive smart sensor nebulizer kits and schedule preventative respiratory telehealth reviews for all {fl_summary['cohort_n']:,} identified members before peak summer AQI spikes.
           </p>
 
           <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 space-y-2">
             <div class="flex justify-between text-xs font-semibold">
               <span class="text-slate-500">Target Cohort Volume:</span>
-              <span class="font-bold text-slate-900 dark:text-white">365 Members</span>
+              <span id="intv-volume-val" class="font-bold text-slate-900 dark:text-white">{fl_summary['cohort_n']:,} Members</span>
             </div>
             <div class="flex justify-between text-xs font-semibold">
               <span class="text-slate-500">Program Compliance:</span>
@@ -718,17 +752,17 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
           <!-- Numerical Claims Validation List -->
           <div class="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
             <div class="font-bold text-slate-800 dark:text-slate-200 mb-2">Verified Numerical Claims (values_array):</div>
-            <div class="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-medium">
-              <span>&#10003;</span> Median Cost: $12,465.14 matches SQLite runtime record.
+            <div id="fc-claim-cost" class="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-medium">
+              <span>&#10003;</span> Median Cost: ${fl_summary['median_cost']:,.2f} matches SQLite runtime record.
             </div>
-            <div class="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-medium">
-              <span>&#10003;</span> HCC Risk: 0.96 validated against baseline 1.10.
+            <div id="fc-claim-hcc" class="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-medium">
+              <span>&#10003;</span> HCC Risk: {fl_summary['mean_hcc']:.2f} validated against baseline {base_hcc:.2f}.
             </div>
-            <div class="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-medium">
-              <span>&#10003;</span> Environmental Risk Index: 0.88 matches PDI continuous vector.
+            <div id="fc-claim-env" class="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-medium">
+              <span>&#10003;</span> Environmental Risk Index: {fl_summary['composite_risk']:.2f} matches PDI continuous vector.
             </div>
-            <div class="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-medium">
-              <span>&#10003;</span> Cohort Size: N=365 exact member query match.
+            <div id="fc-claim-n" class="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-medium">
+              <span>&#10003;</span> Cohort Size: N={fl_summary['cohort_n']:,} exact member query match.
             </div>
           </div>
 
@@ -852,7 +886,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
           <div class="p-4 rounded-xl bg-purple-50/60 dark:bg-slate-900 border border-purple-200 dark:border-purple-900/60">
             <div class="text-xs text-purple-700 dark:text-purple-300">Gate S3: Staging Readiness</div>
             <div id="hitl-commit-status" class="text-lg font-black text-purple-700 dark:text-purple-400 mt-1">READY TO COMMIT</div>
-            <div class="text-xs text-purple-600/80 dark:text-purple-300/80 mt-0.5">HITL Approval Required</div>
+            <div id="hitl-commit-note" class="text-xs text-purple-600/80 dark:text-purple-300/80 mt-0.5">HITL Approval Required</div>
           </div>
         </div>
       </div>
@@ -862,7 +896,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
 
   <!-- Embedded Client-Side Data & Interactive Application Script -->
   <script>
-    // Embedded Data Model
+    // Embedded Data Model (HTML-script-safe JSON)
     const DATA_STORE = {data_payload_json};
 
     let currentTab = 'dashboard';
@@ -870,6 +904,88 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
     let chartLongitudinalInstance = null;
     let chartStatesBarInstance = null;
     let chartAgeGradientInstance = null;
+
+    function computeMedian(values) {{
+      if (!values.length) return 0;
+      const sorted = values.slice().sort((a, b) => a - b);
+      const mid = Math.floor(sorted.length / 2);
+      return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+    }}
+
+    function matchesAgeBracket(age, ageFilter) {{
+      if (ageFilter === 'ALL') return true;
+      if (ageFilter === '18-39') return age >= 18 && age <= 39;
+      if (ageFilter === '40-50') return age >= 40 && age <= 50;
+      if (ageFilter === '51-64') return age >= 51 && age <= 64;
+      if (ageFilter === '65+') return age >= 65;
+      return true;
+    }}
+
+    function matchesCondition(condMask, condFilter) {{
+      if (condFilter === 'ALL') return true;
+      if (condFilter === 'COPD') return (condMask & 1) !== 0;
+      if (condFilter === 'Diabetes') return (condMask & 2) !== 0;
+      if (condFilter === 'Both') return (condMask & 3) === 3;
+      return true;
+    }}
+
+    function matchesRiskTier(riskVal, riskFilter) {{
+      if (riskFilter === 'ALL') return true;
+      if (riskFilter === 'HIGH') return riskVal > 0.75;
+      if (riskFilter === 'MED') return riskVal >= 0.45 && riskVal <= 0.75;
+      if (riskFilter === 'LOW') return riskVal < 0.45;
+      return true;
+    }}
+
+    function filterMemberRows(state, ageFilter, condFilter, riskFilter) {{
+      const states = DATA_STORE.members.states;
+      const targetStateIdx = state === 'ALL' ? -1 : states.indexOf(state);
+      if (state !== 'ALL' && targetStateIdx === -1) return [];
+      return DATA_STORE.members.rows.filter(r => {{
+        if (targetStateIdx !== -1 && r[0] !== targetStateIdx) return false;
+        if (!matchesAgeBracket(r[1], ageFilter)) return false;
+        if (!matchesCondition(r[2], condFilter)) return false;
+        if (!matchesRiskTier(r[5], riskFilter)) return false;
+        return true;
+      }});
+    }}
+
+    function summarizeRows(rows) {{
+      const base = DATA_STORE.baseline;
+      if (!rows.length) {{
+        return {{
+          n: 0, medianCost: 0, meanHcc: 0, copdRate: 0, meanRisk: 0, meanAqi: 0,
+          gap: 0, costDeltaPct: 0, hccDeltaPct: 0, copdDeltaPct: 0, riskDeltaPct: 0, topZips: []
+        }};
+      }}
+      const costs = rows.map(r => r[3]);
+      let hccSum = 0, riskSum = 0, aqiSum = 0, copdCnt = 0;
+      const zipFreq = {{}};
+      for (const r of rows) {{
+        hccSum += r[4];
+        riskSum += r[5];
+        aqiSum += r[6];
+        if ((r[2] & 1) !== 0) copdCnt += 1;
+        if (r[7]) zipFreq[r[7]] = (zipFreq[r[7]] || 0) + 1;
+      }}
+      const n = rows.length;
+      const medianCost = computeMedian(costs);
+      const meanHcc = hccSum / n;
+      const copdRate = copdCnt / n;
+      const meanRisk = riskSum / n;
+      const meanAqi = aqiSum / n;
+      const gap = Math.max(0, medianCost - base.total_cost);
+      const pct = (val, ref) => ref ? ((val - ref) / ref) * 100 : 0;
+      const topZips = Object.entries(zipFreq).sort((a, b) => b[1] - a[1]).slice(0, 2).map(e => e[0]);
+      return {{
+        n, medianCost, meanHcc, copdRate, meanRisk, meanAqi, gap,
+        costDeltaPct: pct(medianCost, base.total_cost),
+        hccDeltaPct: pct(meanHcc, base.hcc_score),
+        copdDeltaPct: pct(copdRate, base.copd_prevalence),
+        riskDeltaPct: pct(meanRisk, base.composite_risk),
+        topZips
+      }};
+    }}
 
     // Theme Toggle Function
     function toggleTheme() {{
@@ -898,27 +1014,72 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
         const el = document.getElementById('surface-' + s);
         const btn = document.getElementById('btn-' + s);
         if (el) {{
-          if (s === tabName) {{
-            el.classList.remove('hidden');
-          }} else {{
-            el.classList.add('hidden');
-          }}
+          if (s === tabName) el.classList.remove('hidden');
+          else el.classList.add('hidden');
         }}
         if (btn) {{
-          if (s === tabName) {{
-            btn.classList.add('active');
-          }} else {{
-            btn.classList.remove('active');
-          }}
+          if (s === tabName) btn.classList.add('active');
+          else btn.classList.remove('active');
         }}
       }});
 
       if (tabName === 'analytics') {{
-        setTimeout(renderCharts, 50);
+        setTimeout(updateFilteredAnalytics, 50);
       }}
     }}
 
     function drilldownCohort(state, ageMin, ageMax) {{
+      const states = DATA_STORE.members.states;
+      const targetIdx = state && state !== 'ALL' ? states.indexOf(state) : -1;
+      const rows = DATA_STORE.members.rows.filter(r => {{
+        if (targetIdx !== -1 && r[0] !== targetIdx) return false;
+        if (ageMin != null && r[1] < ageMin) return false;
+        if (ageMax != null && r[1] > ageMax) return false;
+        return true;
+      }});
+      const s = summarizeRows(rows);
+      const base = DATA_STORE.baseline;
+      const stLabel = state || 'ALL';
+      const ageLabel = (ageMin != null && ageMax != null) ? `Age ${{ageMin}}–${{ageMax}}` : 'All Ages';
+      const zipsStr = s.topZips.length ? s.topZips.join(', ') : 'All ZIPs';
+
+      document.getElementById('deepdive-badge').textContent = `Target Cohort: ${{stLabel}} (${{ageLabel}}) | N=${{s.n.toLocaleString()}}`;
+      document.getElementById('deepdive-title').textContent = `${{stLabel}} Cohort (${{ageLabel}}) vs National Baseline`;
+      document.getElementById('deepdive-subtitle').textContent = `Non-Clinical Risk Divergence across top ZIPs (${{zipsStr}})`;
+
+      document.getElementById('dd-cost-val').textContent = '$' + Math.round(s.medianCost).toLocaleString();
+      document.getElementById('dd-cost-sub').textContent = `Baseline: $${{Math.round(base.total_cost).toLocaleString()}} | Δ ${{s.costDeltaPct >= 0 ? '+' : ''}}${{s.costDeltaPct.toFixed(1)}}%`;
+      document.getElementById('dd-hcc-val').textContent = s.meanHcc.toFixed(2);
+      document.getElementById('dd-hcc-sub').textContent = `Baseline: ${{base.hcc_score.toFixed(2)}} | Δ ${{s.hccDeltaPct >= 0 ? '+' : ''}}${{s.hccDeltaPct.toFixed(1)}}%`;
+      document.getElementById('dd-copd-val').textContent = (s.copdRate * 100).toFixed(1) + '%';
+      document.getElementById('dd-copd-sub').textContent = `Baseline: ${{(base.copd_prevalence * 100).toFixed(1)}}% | Δ ${{s.copdDeltaPct >= 0 ? '+' : ''}}${{s.copdDeltaPct.toFixed(1)}}%`;
+      document.getElementById('dd-env-val').textContent = s.meanRisk.toFixed(2);
+      document.getElementById('dd-env-sub').textContent = `Ref Benchmark: ${{base.composite_risk.toFixed(2)}} | Δ ${{s.riskDeltaPct >= 0 ? '+' : ''}}${{s.riskDeltaPct.toFixed(1)}}%`;
+
+      const isParadox = s.costDeltaPct > 0 && s.hccDeltaPct < 0;
+      document.getElementById('dd-paradox-heading').textContent = isParadox ? 'Actuarial Paradox Discovered' : 'Cohort Cost vs. Clinical Risk Profile';
+      document.getElementById('dd-paradox-body').textContent =
+        `Members in this ${{stLabel}} cohort (${{ageLabel}}, N=${{s.n.toLocaleString()}}) show ` +
+        `${{Math.abs(s.costDeltaPct).toFixed(1)}}% ${{s.costDeltaPct >= 0 ? 'higher' : 'lower'}} median claims costs ` +
+        `($${{Math.round(s.medianCost).toLocaleString()}} vs $${{Math.round(base.total_cost).toLocaleString()}}) ` +
+        `with a ${{Math.abs(s.hccDeltaPct).toFixed(1)}}% ${{s.hccDeltaPct < 0 ? 'lower' : 'higher'}} CMS-HCC clinical risk score ` +
+        `and mean EPA PM2.5 AQI of ${{s.meanAqi.toFixed(1)}}.`;
+
+      const marginM = ((s.gap * s.n) / 1000000).toFixed(2);
+      document.getElementById('intv-cohort-subtitle').textContent = `${{stLabel}} Cohort (${{ageLabel}}) • Verified Grounding 100%`;
+      document.getElementById('intv-pricing-summary').textContent =
+        `Apply a calibrated non-clinical environmental risk surcharge to commercial group renewals in target ZIPs (${{zipsStr}}) to protect $${{marginM}}M in portfolio margin.`;
+      document.getElementById('intv-loading-val').textContent = `+$${{Math.round(s.gap).toLocaleString()}} / member / yr`;
+      document.getElementById('intv-zips-val').textContent = zipsStr;
+      document.getElementById('intv-margin-val').textContent = `$${{marginM}}M`;
+      document.getElementById('intv-clinical-summary').textContent =
+        `Deploy proactive smart sensor nebulizer kits and preventative respiratory telehealth reviews for all ${{s.n.toLocaleString()}} identified members in ${{stLabel}}.`;
+      document.getElementById('intv-volume-val').textContent = `${{s.n.toLocaleString()}} Members`;
+      document.getElementById('fc-claim-cost').textContent = `✓ Median Cost: $${{s.medianCost.toFixed(2)}} matches embedded SQLite dataset.`;
+      document.getElementById('fc-claim-hcc').textContent = `✓ HCC Risk: ${{s.meanHcc.toFixed(2)}} validated against baseline ${{base.hcc_score.toFixed(2)}}.`;
+      document.getElementById('fc-claim-env').textContent = `✓ Environmental Risk Index: ${{s.meanRisk.toFixed(2)}} matches PDI continuous vector.`;
+      document.getElementById('fc-claim-n').textContent = `✓ Cohort Size: N=${{s.n.toLocaleString()}} exact member query match.`;
+
       switchTab('cohort');
     }}
 
@@ -948,102 +1109,68 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
       const condition = document.getElementById('filter-condition').value;
       const risk = document.getElementById('filter-risk').value;
 
-      let memberCount = 50000;
-      let cost = 9080;
-      let hcc = 1.10;
-      let env = 0.42;
-      let aqi = 48.5;
-      let gap = 0;
+      const filteredRows = filterMemberRows(state, age, condition, risk);
+      const s = summarizeRows(filteredRows);
+      const base = DATA_STORE.baseline;
+      const pctOfTotal = DATA_STORE.total_lives ? ((s.n / DATA_STORE.total_lives) * 100).toFixed(1) : '0.0';
 
-      if (state === 'FL') {{
-        memberCount = 6800;
-        cost = 11840;
-        hcc = 0.98;
-        env = 0.88;
-        aqi = 86.4;
-        gap = 4820;
-        if (age === '40-50') {{
-          memberCount = 1840;
-          cost = 12465;
-          hcc = 0.96;
-          env = 0.88;
-          aqi = 88.2;
-          gap = 6400;
-        }}
-      }} else if (state === 'CA') {{
-        memberCount = 7500;
-        cost = 11420;
-        hcc = 1.02;
-        env = 0.84;
-        aqi = 82.1;
-        gap = 3720;
-      }} else if (state === 'TX') {{
-        memberCount = 7200;
-        cost = 10980;
-        hcc = 1.05;
-        env = 0.81;
-        aqi = 78.6;
-        gap = 3320;
-      }} else if (state === 'VT' || state === 'NH') {{
-        memberCount = 1200;
-        cost = 7850;
-        hcc = 1.14;
-        env = 0.22;
-        aqi = 24.1;
-        gap = 0;
-      }}
+      document.getElementById('cohort-mbr-count').textContent = s.n.toLocaleString();
+      document.getElementById('cohort-mbr-sub').textContent = s.n ? `${{pctOfTotal}}% of Monitored Lives` : 'No matching members';
+      document.getElementById('cohort-cost-val').textContent = '$' + Math.round(s.medianCost).toLocaleString();
 
-      if (risk === 'HIGH' && state === 'ALL') {{
-        memberCount = 12500;
-        cost = 11650;
-        hcc = 1.01;
-        env = 0.82;
-        aqi = 84.0;
-        gap = 4200;
-      }}
-
-      document.getElementById('cohort-mbr-count').innerText = memberCount.toLocaleString();
-      document.getElementById('cohort-cost-val').innerText = '$' + cost.toLocaleString();
-      
-      const costDelta = (((cost - 9080) / 9080) * 100).toFixed(1);
       const costDeltaEl = document.getElementById('cohort-cost-delta');
-      if (costDelta > 0) {{
-        costDeltaEl.innerText = 'Δ +' + costDelta + '% vs $9,080';
+      if (!s.n) {{
+        costDeltaEl.textContent = 'No records in slice';
+        costDeltaEl.className = 'text-[10px] font-bold text-slate-500';
+      }} else if (s.costDeltaPct > 0.05) {{
+        costDeltaEl.textContent = `Δ +${{s.costDeltaPct.toFixed(1)}}% vs $${{Math.round(base.total_cost).toLocaleString()}}`;
         costDeltaEl.className = 'text-[10px] font-bold text-red-600';
-      }} else if (costDelta < 0) {{
-        costDeltaEl.innerText = 'Δ ' + costDelta + '% vs $9,080';
+      }} else if (s.costDeltaPct < -0.05) {{
+        costDeltaEl.textContent = `Δ ${{s.costDeltaPct.toFixed(1)}}% vs $${{Math.round(base.total_cost).toLocaleString()}}`;
         costDeltaEl.className = 'text-[10px] font-bold text-emerald-600';
       }} else {{
-        costDeltaEl.innerText = 'Baseline ($9,080)';
+        costDeltaEl.textContent = `Baseline ($${{Math.round(base.total_cost).toLocaleString()}})`;
         costDeltaEl.className = 'text-[10px] font-bold text-slate-500';
       }}
 
-      document.getElementById('cohort-hcc-val').innerText = hcc.toFixed(2);
-      document.getElementById('cohort-env-val').innerText = env.toFixed(2);
-      document.getElementById('cohort-env-delta').innerText = 'AQI PM2.5: ' + aqi.toFixed(1);
+      document.getElementById('cohort-hcc-val').textContent = s.meanHcc.toFixed(2);
+      document.getElementById('cohort-hcc-delta').textContent = s.n
+        ? `Δ ${{s.hccDeltaPct >= 0 ? '+' : ''}}${{s.hccDeltaPct.toFixed(1)}}% vs ${{base.hcc_score.toFixed(2)}}`
+        : 'No records in slice';
+      document.getElementById('cohort-env-val').textContent = s.meanRisk.toFixed(2);
+      document.getElementById('cohort-env-delta').textContent = `AQI PM2.5: ${{s.meanAqi.toFixed(1)}}`;
 
-      document.getElementById('cohort-gap-val').innerHTML = (gap > 0 ? '+$' + gap.toLocaleString() : '$0') + '<span class="text-[10px] font-normal text-slate-400">/mbr</span>';
+      const gapRounded = Math.round(s.gap);
+      document.getElementById('cohort-gap-val').innerHTML =
+        (gapRounded > 0 ? '+$' + gapRounded.toLocaleString() : '$0') +
+        '<span class="text-[10px] font-normal text-slate-400">/mbr</span>';
 
-      renderCharts();
+      renderCharts(state, age, condition, risk);
     }}
 
-    function renderCharts() {{
+    function renderCharts(state, age, condition, risk) {{
+      const activeState = state || (document.getElementById('filter-state') ? document.getElementById('filter-state').value : 'ALL');
+      const activeAge = age || (document.getElementById('filter-age') ? document.getElementById('filter-age').value : 'ALL');
+      const activeCond = condition || (document.getElementById('filter-condition') ? document.getElementById('filter-condition').value : 'ALL');
+      const activeRisk = risk || (document.getElementById('filter-risk') ? document.getElementById('filter-risk').value : 'ALL');
+
       const textColor = isDarkMode ? '#cbd5e1' : '#475569';
       const gridColor = isDarkMode ? '#1e293b' : '#f1f5f9';
+      const baseCost = DATA_STORE.baseline.total_cost;
 
-      // 1. Longitudinal Line Chart
+      // 1. Longitudinal Line Chart (updates for selected state)
       const ctxLong = document.getElementById('chart-longitudinal');
       if (ctxLong) {{
         if (chartLongitudinalInstance) chartLongitudinalInstance.destroy();
-        const mData = DATA_STORE.monthly_trends;
+        const mData = DATA_STORE.monthly_trends_by_state[activeState] || DATA_STORE.monthly_trends_by_state['ALL'];
         chartLongitudinalInstance = new Chart(ctxLong, {{
           type: 'line',
           data: {{
             labels: mData.months,
             datasets: [
               {{
-                label: 'Monthly Claims ($)',
-                data: mData.costs,
+                label: `${{activeState === 'ALL' ? 'Reference' : activeState}} Monthly Claims ($)`,
+                data: mData.cohort_claims_cost,
                 borderColor: '#2563eb',
                 backgroundColor: 'rgba(37, 99, 235, 0.1)',
                 borderWidth: 2.5,
@@ -1053,7 +1180,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
               }},
               {{
                 label: 'EPA PM2.5 AQI Exposure',
-                data: mData.aqi,
+                data: mData.cohort_aqi,
                 borderColor: '#ef4444',
                 borderWidth: 2,
                 borderDash: [4, 4],
@@ -1088,19 +1215,33 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
         }});
       }}
 
-      // 2. States Bar Chart
+      // 2. States Bar Chart (dynamically computed across age/condition/risk filters)
       const ctxStates = document.getElementById('chart-states-bar');
       if (ctxStates) {{
         if (chartStatesBarInstance) chartStatesBarInstance.destroy();
-        const sData = DATA_STORE.state_aggs;
-        const colors = sData.costs.map(c => c > 10500 ? '#ef4444' : (c > 9080 ? '#f97316' : '#10b981'));
+        const sliceForStates = filterMemberRows('ALL', activeAge, activeCond, activeRisk);
+        const states = DATA_STORE.members.states;
+        const costsByIdx = states.map(() => []);
+        for (const r of sliceForStates) {{
+          if (r[0] >= 0) costsByIdx[r[0]].push(r[3]);
+        }}
+        const orderedStates = DATA_STORE.state_aggs.states;
+        const barCosts = orderedStates.map(st => {{
+          const idx = states.indexOf(st);
+          return idx >= 0 ? Math.round(computeMedian(costsByIdx[idx])) : 0;
+        }});
+        const colors = orderedStates.map((st, i) => {{
+          if (activeState !== 'ALL' && st !== activeState) return 'rgba(148, 163, 184, 0.35)';
+          const c = barCosts[i];
+          return c > 10500 ? '#ef4444' : (c > baseCost ? '#f97316' : '#10b981');
+        }});
         chartStatesBarInstance = new Chart(ctxStates, {{
           type: 'bar',
           data: {{
-            labels: sData.states,
+            labels: orderedStates,
             datasets: [{{
               label: 'Median Claims Cost ($)',
-              data: sData.costs,
+              data: barCosts,
               backgroundColor: colors,
               borderRadius: 6
             }}]
@@ -1122,19 +1263,31 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
         }});
       }}
 
-      // 3. Age Gradient Paradox Curve
+      // 3. Age Gradient Paradox Curve (dynamically computed for active state/condition/risk)
       const ctxAge = document.getElementById('chart-age-gradient');
       if (ctxAge) {{
         if (chartAgeGradientInstance) chartAgeGradientInstance.destroy();
-        const aData = DATA_STORE.age_gradients;
+        const ageBins = [
+          {{ label: '18–29', min: 18, max: 29 }},
+          {{ label: '30–39', min: 30, max: 39 }},
+          {{ label: '40–50', min: 40, max: 50 }},
+          {{ label: '51–64', min: 51, max: 64 }},
+          {{ label: '65+', min: 65, max: 120 }}
+        ];
+        const sliceForAge = filterMemberRows(activeState, 'ALL', activeCond, activeRisk);
+        const cohortAgeCosts = ageBins.map(bin => {{
+          const vals = sliceForAge.filter(r => r[1] >= bin.min && r[1] <= bin.max).map(r => r[3]);
+          return Math.round(computeMedian(vals));
+        }});
+        const aBase = DATA_STORE.age_gradients_base;
         chartAgeGradientInstance = new Chart(ctxAge, {{
           type: 'line',
           data: {{
-            labels: aData.brackets,
+            labels: aBase.brackets,
             datasets: [
               {{
-                label: 'Incurred Claims ($)',
-                data: aData.costs,
+                label: `${{activeState === 'ALL' ? 'Filtered' : activeState}} Incurred Claims ($)`,
+                data: cohortAgeCosts,
                 borderColor: '#ef4444',
                 backgroundColor: 'rgba(239, 68, 68, 0.1)',
                 borderWidth: 3,
@@ -1142,8 +1295,8 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
                 fill: true
               }},
               {{
-                label: 'Expected Clinical Cost Baseline ($)',
-                data: aData.base_costs,
+                label: 'National Clinical Cost Baseline ($)',
+                data: aBase.base_costs,
                 borderColor: '#94a3b8',
                 borderWidth: 2,
                 borderDash: [5, 5],
@@ -1172,12 +1325,15 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
     function approveAndCommitProxies() {{
       const btn = document.getElementById('btn-approve-proxies');
       const statusEl = document.getElementById('hitl-commit-status');
-      btn.innerText = 'Committed to Database';
+      const noteEl = document.getElementById('hitl-commit-note');
+      btn.textContent = 'Committed (Canvas Preview)';
       btn.className = 'px-5 py-2.5 rounded-xl bg-slate-500 text-white font-bold text-xs cursor-not-allowed';
       btn.disabled = true;
-      statusEl.innerText = 'COMMITTED (V_combined)';
+      statusEl.textContent = 'COMMITTED (V_combined)';
       statusEl.className = 'text-lg font-black text-emerald-600 dark:text-emerald-400 mt-1';
-      alert('Successfully committed candidate proxies (PDI_AQI_PM25_Proxy & Structural_Transit_Barrier_Proxy) to runtime view V_combined!');
+      if (noteEl) {{
+        noteEl.textContent = 'PDI_AQI_PM25_Proxy & Structural_Transit_Barrier_Proxy approved (standalone Canvas preview)';
+      }}
     }}
 
     // Initial Launch
@@ -1194,6 +1350,6 @@ def generate_canvas_html(base_dir: str = BASE_DIR) -> str:
 if __name__ == "__main__":
     out_file = os.path.join(BASE_DIR, "ui", "population_health_canvas.html")
     html_content = generate_canvas_html()
-    with open(out_file, "w") as f:
+    with open(out_file, "w", encoding="utf-8") as f:
         f.write(html_content)
     print(f"Generated standalone Canvas HTML application: {out_file} ({len(html_content):,} bytes)")

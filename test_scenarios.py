@@ -3,57 +3,82 @@
 Automated Verification Test Suite for Population Health Skill.
 Verifies:
 1. Data integrity & schema validation across all synthetic JSON files.
-2. In-memory SQLite runtime view V_combined queries.
+2. In-memory SQLite runtime view V_combined queries, fail-closed loading, and edge cases.
 3. CUJ 1: Executive Dashboard & Geospatial Exploration (Surface 1 -> Surface 2 -> Surface 3).
 4. CUJ 2: Actuarial Data Enrichment & HITL Staging (PQA -> PEA -> Surface 4 -> Commit).
 5. A2UI v0.8 JSON schema compliance, pure ASCII output, and valid BasicCatalog components.
+6. Regression tests for fact-checking, HTTP validation & path safety, Canvas XSS/filters,
+   NL2SQL cohort parity, PQA/PEA behavior, map_generator fail-closed behavior, and OSS hygiene.
 """
 
+import io
 import json
 import os
+import re
+import subprocess
 import sys
+import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
+from contextlib import redirect_stdout
+from unittest.mock import patch
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from engines.mock_database import get_database
-from engines.mock_pqa import get_pqa_engine
-from engines.mock_pea import get_pea_engine
-from engines.mock_nl2sql import get_nl2sql_engine
-from engines.mock_pie import get_pie_engine
+import run_demo
+import serve_web_preview
+from engines.map_generator import get_state_risk_data
+from engines.mock_database import MockDatabase
+from engines.mock_nl2sql import MockNL2SQLEngine
+from engines.mock_pea import MockPEAEngine
+from engines.mock_pie import MockPIEEngine
+from engines.mock_pqa import MockPQAEngine
+from ui import generate_canvas_html
+from ui.a2ui_catalog import make_button
+from ui.templates_cohort import get_cohort_comparison_surface
 from ui.templates_dashboard import get_executive_dashboard_surface, render_dashboard_a2ui
-from ui.templates_cohort import get_cohort_comparison_surface, render_cohort_a2ui
-from ui.templates_interventions import get_actionable_interventions_surface, render_interventions_a2ui
-from ui.templates_hitl_approval import get_hitl_approval_surface, render_hitl_approval_a2ui
-from ui.vega_specs import get_us_choropleth_vega_spec, get_cohort_comparison_vega_spec
+from ui.templates_interventions import get_actionable_interventions_surface
+from ui.vega_specs import (
+    get_cohort_comparison_vega_spec,
+    get_cost_vs_hcc_scatter_spec,
+    get_us_choropleth_vega_spec,
+)
 
 
 class TestPopulationHealthSkill(unittest.TestCase):
-    """Full test suite covering database, engines, UI surfaces, and end-to-end CUJs."""
+    """Full test suite covering database, engines, HTTP server, UI surfaces, and regressions."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.db = get_database()
-        cls.pqa = get_pqa_engine()
-        cls.pea = get_pea_engine()
-        cls.nl2sql = get_nl2sql_engine()
-        cls.pie = get_pie_engine()
+    def setUp(self):
+        # Isolated per-test database and engine instances prevent cross-test state pollution
+        self.db = MockDatabase()
+        self.pqa = MockPQAEngine()
+        self.pea = MockPEAEngine(db=self.db, pqa=self.pqa)
+        self.nl2sql = MockNL2SQLEngine(db=self.db)
+        self.pie = MockPIEEngine(db=self.db)
+
+    def tearDown(self):
+        self.db.conn.close()
 
     def test_01_synthetic_data_files_exist_and_valid(self):
         """Verify synthetic datasets exist and have expected record counts."""
         data_dir = os.path.join(BASE_DIR, "data")
-        self.assertTrue(os.path.exists(os.path.join(data_dir, "synthetic_members.json")))
-        self.assertTrue(os.path.exists(os.path.join(data_dir, "synthetic_geo_pdi.json")))
-        self.assertTrue(os.path.exists(os.path.join(data_dir, "synthetic_baseline_stats.json")))
-        self.assertTrue(os.path.exists(os.path.join(data_dir, "synthetic_proxies.json")))
+        for fname in (
+            "synthetic_members.json",
+            "synthetic_geo_pdi.json",
+            "synthetic_baseline_stats.json",
+            "synthetic_proxies.json",
+        ):
+            self.assertTrue(os.path.isfile(os.path.join(data_dir, fname)))
 
-        with open(os.path.join(data_dir, "synthetic_members.json")) as f:
+        with open(os.path.join(data_dir, "synthetic_members.json"), encoding="utf-8") as f:
             members = json.load(f)
         self.assertEqual(len(members), 5000)
 
-        with open(os.path.join(data_dir, "synthetic_baseline_stats.json")) as f:
+        with open(os.path.join(data_dir, "synthetic_baseline_stats.json"), encoding="utf-8") as f:
             baseline = json.load(f)
         self.assertGreaterEqual(len(baseline), 4)
 
@@ -84,31 +109,31 @@ class TestPopulationHealthSkill(unittest.TestCase):
         self.assertGreater(os.path.getsize(os.path.join(assets_dir, "regional_hotspots.png")), 10000)
 
     def test_04_cuj1_step1_executive_dashboard(self):
-        """CUJ 1 Step 1: Render Executive Dashboard Surface."""
+        """CUJ 1 Step 1: Render Executive Dashboard Surface with live 5,000-member metrics."""
         messages = get_executive_dashboard_surface()
         self.assertEqual(len(messages), 3)
         self.assertIn("beginRendering", messages[0])
         self.assertEqual(messages[0]["beginRendering"]["surfaceId"], "executive-dashboard")
         self.assertIn("surfaceUpdate", messages[1])
-        
+
         components = messages[1]["surfaceUpdate"]["components"]
-        comp_ids = [c["id"] for c in components]
-        self.assertIn("dash_root", comp_ids)
-        self.assertIn("kpi_card", comp_ids)
-        self.assertIn("map_image", comp_ids)
-        self.assertIn("btn_fl", comp_ids)
+        comp_by_id = {c["id"]: c["component"] for c in components}
+        self.assertIn("dash_root", comp_by_id)
+        self.assertIn("kpi_card", comp_by_id)
+        self.assertIn("map_image", comp_by_id)
+        self.assertIn("btn_fl", comp_by_id)
+        self.assertEqual(comp_by_id["kpi_lives_val"]["Text"]["text"]["literalString"], "5,000 Lives")
 
         payload_str = render_dashboard_a2ui()
         self.assertTrue(payload_str.startswith("<a2ui-json>"))
         self.assertTrue(payload_str.endswith("</a2ui-json>"))
-        # Verify pure ASCII
-        payload_str.encode('ascii')
+        payload_str.encode("ascii")
 
     def test_05_cuj1_step2_florida_cohort_drilldown(self):
         """CUJ 1 Step 2: Resolve Florida Age 40-50 Cohort and Render Cohort Comparison Card."""
         cohort_res = self.nl2sql.resolve_cohort("Drilldown: Florida Hot Spot", state="FL", age_min=40, age_max=50)
         summary = cohort_res["summary"]
-        
+
         self.assertGreater(summary["cohort_n"], 50)
         self.assertGreater(summary["median_cost"], summary["baseline_cost"])
         self.assertLess(summary["mean_hcc"], summary["baseline_hcc"])  # Paradox
@@ -116,7 +141,7 @@ class TestPopulationHealthSkill(unittest.TestCase):
 
         messages = cohort_res["a2ui_messages"]
         self.assertEqual(messages[0]["beginRendering"]["surfaceId"], "cohort-comparison")
-        
+
         comp_ids = [c["id"] for c in messages[1]["surfaceUpdate"]["components"]]
         self.assertIn("cohort_root", comp_ids)
         self.assertIn("tile_cost", comp_ids)
@@ -128,20 +153,14 @@ class TestPopulationHealthSkill(unittest.TestCase):
         summary = self.db.get_cohort_summary(state="FL", age_min=40, age_max=50)
         intv_res = self.pie.generate_interventions(cohort_summary=summary, state="FL", age_min=40, age_max=50)
 
-        # Persona verifications
         self.assertIn("Pricing", intv_res["pricing_intervention"]["persona"])
         self.assertIn("Clinical Operations", intv_res["clinical_intervention"]["persona"])
-        
-        # Fact-checking verification
         self.assertEqual(intv_res["fact_checking"]["status"], "PASS")
         self.assertEqual(intv_res["fact_checking"]["match_rate"], "100%")
-
-        # AutoRater verification
         self.assertEqual(intv_res["autorater"]["grounding"], 5.0)
         self.assertEqual(intv_res["autorater"]["clinical_safety"], 5.0)
         self.assertEqual(intv_res["autorater"]["tcpa_cms_compliance"], "PASS")
 
-        # Surface 3 payload verification
         messages = intv_res["a2ui_messages"]
         self.assertEqual(messages[0]["beginRendering"]["surfaceId"], "actionable-interventions")
         comp_ids = [c["id"] for c in messages[1]["surfaceUpdate"]["components"]]
@@ -151,16 +170,16 @@ class TestPopulationHealthSkill(unittest.TestCase):
         self.assertIn("btn_dispatch", comp_ids)
 
     def test_07_cuj2_actuarial_enrichment_journey(self):
-        """CUJ 2: Actuarial Proxy Quality Assessment & HITL Staging Approval."""
-        enrich_res = self.pea.run_enrichment_pipeline("Help me find non-clinical ZIP-level drivers of cost not captured by HCC")
-        
+        """CUJ 2: Actuarial Proxy Quality Assessment & HITL Staging Approval (isolated DB)."""
+        enrich_res = self.pea.run_enrichment_pipeline(
+            "Help me find non-clinical ZIP-level drivers of cost not captured by HCC"
+        )
         self.assertEqual(enrich_res["s1"]["status"], "PASS")
         self.assertEqual(enrich_res["s2"]["status"], "PASS")
         self.assertAlmostEqual(enrich_res["s2"]["proxies"][0]["correlation_r"], 0.33, places=2)
         self.assertAlmostEqual(enrich_res["s2"]["proxies"][1]["correlation_r"], 0.31, places=2)
         self.assertEqual(enrich_res["s3"]["status"], "READY_FOR_COMMIT")
 
-        # Surface 4 payload check
         messages = enrich_res["a2ui_messages"]
         self.assertEqual(messages[0]["beginRendering"]["surfaceId"], "actuarial-hitl-approval")
         comp_ids = [c["id"] for c in messages[1]["surfaceUpdate"]["components"]]
@@ -168,25 +187,29 @@ class TestPopulationHealthSkill(unittest.TestCase):
         self.assertIn("quality_gates_card", comp_ids)
         self.assertIn("btn_approve", comp_ids)
 
-        # Commit approval
         commit_res = self.pea.commit_approval(["PDI_AQI_PM25_Proxy", "Structural_Transit_Barrier_Proxy"])
         self.assertEqual(commit_res["status"], "COMMITTED")
         self.assertGreater(commit_res["committed_count"], 0)
 
-    def test_08_vega_specs_validity(self):
-        """Verify Vega-Lite specs structure and required fields."""
-        us_spec = get_us_choropleth_vega_spec()
+    def test_08_vega_specs_validity_and_local_data(self):
+        """Verify Vega-Lite specs embed local GeoJSON/data without broken URLs or external CDN."""
+        us_spec = get_us_choropleth_vega_spec(db=self.db)
         self.assertIn("$schema", us_spec)
         self.assertEqual(us_spec["mark"]["type"], "geoshape")
+        self.assertNotIn("url", us_spec["data"])
+        self.assertIn("values", us_spec["data"])
 
         cohort_spec = get_cohort_comparison_vega_spec()
         self.assertIn("$schema", cohort_spec)
         self.assertEqual(cohort_spec["mark"]["type"], "bar")
 
-    def test_09_canvas_html_generation(self):
-        """Verify native Canvas HTML/CSS/JS generator produces valid self-contained output."""
-        from ui.canvas_app import generate_canvas_html
-        html = generate_canvas_html()
+        scatter_spec = get_cost_vs_hcc_scatter_spec(db=self.db, sample_size=50)
+        self.assertNotIn("url", scatter_spec["data"])
+        self.assertEqual(len(scatter_spec["data"]["values"]), 50)
+
+    def test_09_canvas_html_generation_and_sync(self):
+        """Verify Canvas HTML generator, MN filter, CSS badge fix, and checked-in artifact sync."""
+        html = generate_canvas_html(db=self.db)
         self.assertIn("<!DOCTYPE html>", html)
         self.assertIn("Population Health Intelligence", html)
         self.assertIn("cdn.jsdelivr.net/npm/chart.js", html)
@@ -195,6 +218,333 @@ class TestPopulationHealthSkill(unittest.TestCase):
         self.assertIn("DATA_STORE", html)
         self.assertIn("Florida Coast (FL)", html)
         self.assertIn("Unpriced Risk Gap", html)
+        self.assertIn('<option value="MN">Minnesota (MN)</option>', html)
+        self.assertNotIn('<option value="WA">', html)
+        self.assertNotIn(">50,000<", html)
+        self.assertIn("rgba(22, 163, 74, 0.2)", html)
+
+        match = re.search(r"const DATA_STORE = (\{.*?\});\n", html)
+        self.assertIsNotNone(match, "DATA_STORE JSON block not found in Canvas HTML")
+        data_store = json.loads(match.group(1))
+        self.assertEqual(data_store["total_lives"], 5000)
+        self.assertEqual(len(data_store["members"]["rows"]), 5000)
+        self.assertIn("MN", data_store["members"]["states"])
+        self.assertEqual(len(data_store["members"]["states"]), 15)
+        self.assertIn("MN", data_store["monthly_trends_by_state"])
+
+        canvas_path = os.path.join(BASE_DIR, "ui", "population_health_canvas.html")
+        with open(canvas_path, encoding="utf-8") as f:
+            checked_in = f.read()
+        self.assertEqual(html, checked_in, "ui/population_health_canvas.html is out of sync with generate_canvas_html()")
+
+    # --- Regression tests for all code-review findings ---
+
+    def test_10_pie_verify_facts_and_zero_boundaries(self):
+        """Verify verify_facts fails on fabricated claims and generate_interventions handles 0 loading / empty cohort."""
+        fl_summary = self.db.get_cohort_summary(state="FL", age_min=40, age_max=50)
+        bogus = self.pie.verify_facts(
+            {"median_cost": 999999.0, "baseline_cost": -500.0, "cohort_n": 123456, "unpriced_loading": 1.0},
+            fl_summary,
+        )
+        self.assertEqual(bogus["status"], "FAIL")
+        self.assertEqual(bogus["verified_count"], 0)
+        self.assertEqual(bogus["match_rate"], "0.0%")
+        self.assertTrue(all(not d["verified"] for d in bogus["details"]))
+
+        empty_claims = self.pie.verify_facts({}, fl_summary)
+        self.assertEqual(empty_claims["status"], "FAIL")
+
+        bool_claims = self.pie.verify_facts({"cohort_n": True}, {"cohort_n": 1})
+        self.assertEqual(bool_claims["status"], "FAIL")
+
+        empty_vt = self.db.get_cohort_summary(state="VT", age_min=95, age_max=99)
+        self.assertEqual(empty_vt["cohort_n"], 0)
+        intv_vt = self.pie.generate_interventions(
+            cohort_summary=empty_vt, state="VT", age_min=95, age_max=99, target_loading=0.0
+        )
+        self.assertEqual(intv_vt["pricing_intervention"]["margin_protection"], "$0.00M")
+        self.assertIn("+$0/member/year", intv_vt["pricing_intervention"]["primary_action"])
+        self.assertTrue(all(z.startswith("05") for z in intv_vt["pricing_intervention"]["target_zips"]))
+        self.assertEqual(intv_vt["cohort_id"], "VT_95_99")
+
+    def test_11_nl2sql_cohort_parity_all_states_and_case_handling(self):
+        """Verify NL2SQL filter parity, all 15 states, 'Oh,' collision fix, lowercase state, and real ZIPs."""
+        res = self.nl2sql.resolve_cohort("COPD patients in high pollution areas in Florida age 40 to 50")
+        self.assertEqual(res["total_records_matched"], res["summary"]["cohort_n"])
+        self.assertGreater(res["summary"]["cohort_n"], 0)
+        self.assertLess(res["summary"]["cohort_n"], 365)
+
+        for code in ("PA", "IL", "NH", "MN", "CO"):
+            parsed = self.nl2sql.parse_intent_to_cohort_params(f"Show me {code} members")
+            self.assertEqual(parsed["state"], code)
+
+        vt_parsed = self.nl2sql.parse_intent_to_cohort_params("Oh, show me Vermont members")
+        self.assertEqual(vt_parsed["state"], "VT")
+
+        oh_parsed = self.nl2sql.parse_intent_to_cohort_params("Show me OH members")
+        self.assertEqual(oh_parsed["state"], "OH")
+
+        fl_lower = self.nl2sql.resolve_cohort(state="fl", age_min=40, age_max=50)
+        self.assertGreater(fl_lower["total_records_matched"], 0)
+        self.assertEqual(fl_lower["summary"]["state"], "FL")
+
+        vt_res = self.nl2sql.resolve_cohort("Vermont members")
+        self.assertEqual(vt_res["summary"]["state"], "VT")
+        self.assertNotIn("77012", vt_res["a2ui_payload"])
+        self.assertNotIn("Age None", vt_res["a2ui_payload"])
+
+    def test_12_database_fail_closed_zero_baselines_and_null_join(self):
+        """Verify missing files raise FileNotFoundError, zero baselines avoid ZeroDivisionError, NULL join handled."""
+        with tempfile.TemporaryDirectory() as empty_dir:
+            with self.assertRaises(FileNotFoundError):
+                MockDatabase(data_dir=empty_dir)
+
+        # Zero baseline denominators must not crash
+        with self.db._lock:
+            self.db.conn.execute("UPDATE baseline_stats SET population_value = 0.0;")
+            self.db.conn.commit()
+        summary_zero = self.db.get_cohort_summary(state="FL", age_min=40, age_max=50)
+        self.assertEqual(summary_zero["cost_delta_pct"], 0.0)
+        self.assertEqual(summary_zero["hcc_delta_pct"], 0.0)
+
+        # Surface 2 template also guards zero baseline denominators
+        msgs = get_cohort_comparison_surface(
+            baseline_cost=0.0, baseline_hcc=0.0, baseline_copd=0.0, baseline_risk=0.0
+        )
+        self.assertEqual(len(msgs), 3)
+
+        # Member whose ZIP is absent from geo_pdi yields NULL LEFT JOIN columns; must not raise TypeError
+        with self.db._lock:
+            self.db.conn.execute(
+                "INSERT INTO members VALUES ('MBR-ORPHAN', 45, 'F', 'ZZ', '99', '00000', '[\"none\"]', 1.0, 5000.0);"
+            )
+            self.db.conn.commit()
+        aggs = self.db.get_state_aggregates()
+        zz = next(r for r in aggs if r["state"] == "ZZ")
+        self.assertEqual(zz["mean_risk"], 0.0)
+        self.assertEqual(zz["mean_aqi"], 0.0)
+
+        # Empty cohort preserves schema keys
+        empty = self.db.get_cohort_summary(state="FL", age_min=95, age_max=99)
+        for key in ("state", "age_min", "age_max", "cohort_n", "top_zips", "values_array"):
+            self.assertIn(key, empty)
+        self.assertEqual(empty["state"], "FL")
+
+    def test_13_pea_commit_approval_and_pqa_heat_routing(self):
+        """Verify PEA respects proxy_names (NOOP on empty, rejects unknown, selective update) & PQA heat routing."""
+        before, _, _ = self.db.execute_query("SELECT * FROM proxies WHERE zip = '33010';")
+        noop = self.pea.commit_approval([])
+        self.assertEqual(noop["status"], "NOOP")
+        self.assertEqual(noop["committed_count"], 0)
+        after_noop, _, _ = self.db.execute_query("SELECT * FROM proxies WHERE zip = '33010';")
+        self.assertEqual(before, after_noop)
+
+        with self.assertRaises(ValueError):
+            self.pea.commit_approval(["Nonexistent_Proxy"])
+
+        orig_struct = before[0]["structural_barrier_risk"]
+        res_single = self.pea.commit_approval(["PDI_AQI_PM25_Proxy"])
+        self.assertEqual(res_single["status"], "COMMITTED")
+        after_single, _, _ = self.db.execute_query("SELECT * FROM proxies WHERE zip = '33010';")
+        self.assertAlmostEqual(after_single[0]["air_quality_proxy"], 0.94, places=2)
+        self.assertEqual(after_single[0]["structural_barrier_risk"], orig_struct)
+
+        heat_intake = self.pqa.process_intake("Evaluate urban heat wave cardiovascular mortality drivers")
+        heat_names = [c["name"] for c in heat_intake["candidates"]]
+        self.assertIn("Urban_Heat_Island_Vulnerability_Proxy", heat_names)
+
+    def test_14_a2ui_bool_before_int_and_dynamic_non_fl_surfaces(self):
+        """Verify make_button emits literalBoolean for bools and CA surfaces do not leak FL metrics."""
+        btn = make_button("b", "t", "act", {"flag": True, "count": 3, "items": ["a", "b"]})
+        ctx = {entry["key"]: entry["value"] for entry in btn["component"]["Button"]["action"]["context"]}
+        self.assertEqual(ctx["flag"], {"literalBoolean": True})
+        self.assertEqual(ctx["count"], {"literalNumber": 3})
+        self.assertEqual(ctx["items"], {"literalString": '["a", "b"]'})
+
+        ca_res = self.nl2sql.resolve_cohort("California members age 40 to 50", state="CA", age_min=40, age_max=50)
+        self.assertNotIn("53.1%", ca_res["a2ui_payload"])
+        self.assertNotIn("15.5%", ca_res["a2ui_payload"])
+
+        ca_intv = self.pie.generate_interventions(
+            cohort_summary=ca_res["summary"], state="CA", age_min=40, age_max=50
+        )
+        self.assertNotIn("FL_40_50", ca_intv["a2ui_payload"])
+        self.assertNotIn("33010", ca_intv["a2ui_payload"])
+        self.assertNotIn("53.1%", ca_intv["a2ui_payload"])
+
+    def test_15_canvas_xss_escaping(self):
+        """Verify script breakout payload in DB cannot escape inline DATA_STORE <script> block."""
+        xss_payload = "</script><script>alert(1)</script>"
+        with self.db._lock:
+            self.db.conn.execute("UPDATE members SET zip = ? WHERE member_id = 'MBR-00001';", (xss_payload,))
+            self.db.conn.commit()
+        html = generate_canvas_html(db=self.db)
+        self.assertNotIn(xss_payload, html)
+        self.assertIn("\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e", html)
+
+    def test_16_http_server_validation_path_safety_and_endpoints(self):
+        """Verify live HTTP boundary validation, asset directory safety, HEAD block, and POST endpoints."""
+        server = serve_web_preview.ReusableThreadingHTTPServer(
+            ("127.0.0.1", 0), serve_web_preview.PopulationHealthPreviewHandler
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{port}"
+
+        def request(path: str, method: str = "GET", body: bytes = None):
+            headers = {"Content-Type": "application/json"} if body is not None else {}
+            req = urllib.request.Request(base_url + path, data=body, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, dict(resp.headers), resp.read()
+            except urllib.error.HTTPError as err:
+                return err.code, dict(err.headers), err.read()
+
+        with patch.object(serve_web_preview, "get_database", return_value=self.db), \
+             patch.object(serve_web_preview, "get_nl2sql_engine", return_value=self.nl2sql), \
+             patch.object(serve_web_preview, "get_pie_engine", return_value=self.pie), \
+             patch.object(serve_web_preview, "get_pea_engine", return_value=self.pea):
+            try:
+                # 1. Invalid age_min returns 400 JSON instead of dropping socket
+                code, _, raw = request("/api/filter_cohort?state=FL&age_min=abc&age_max=50")
+                self.assertEqual(code, 400)
+                self.assertIn("error", json.loads(raw))
+
+                code, _, _ = request("/api/filter_cohort?state=FL&age_min=60&age_max=40")
+                self.assertEqual(code, 400)
+
+                code, _, _ = request("/api/filter_cohort?state=FL&age_min=40&age_max=50&risk_tier=bogus")
+                self.assertEqual(code, 400)
+
+                # 2. high_pm25 filters aqi_pm25 > 100 and lowercase state works
+                code, _, raw = request("/api/filter_cohort?state=fl&age_min=40&age_max=50&risk_tier=high_pm25")
+                self.assertEqual(code, 200)
+                summary = json.loads(raw)["summary"]
+                expected_n = self.db.execute_query(
+                    "SELECT COUNT(*) AS c FROM V_combined WHERE state = 'FL' AND age BETWEEN 40 AND 50 AND aqi_pm25 > 100;"
+                )[0][0]["c"]
+                self.assertEqual(summary["cohort_n"], expected_n)
+
+                # 3. Asset directory & path traversal return 404; valid PNG returns 200
+                code, _, _ = request("/assets/")
+                self.assertEqual(code, 404)
+                code, _, _ = request("/assets/../SKILL.md")
+                self.assertEqual(code, 404)
+                code, hdrs, png_bytes = request("/assets/us_risk_heatmap.png")
+                self.assertEqual(code, 200)
+                self.assertEqual(hdrs.get("Content-Type"), "image/png")
+                self.assertTrue(png_bytes.startswith(b"\x89PNG"))
+
+                # 4. HEAD blocked with 405 (no repo file disclosure)
+                code, _, _ = request("/.git/config", method="HEAD")
+                self.assertEqual(code, 405)
+                code, _, _ = request("/SKILL.md", method="HEAD")
+                self.assertEqual(code, 405)
+
+                # 5. Unknown surface & chart type return 404/400
+                code, _, _ = request("/api/surface?name=does_not_exist")
+                self.assertEqual(code, 404)
+                code, _, _ = request("/api/chart_data?type=unknown")
+                self.assertEqual(code, 400)
+
+                # 6. Dynamic CA cohort & interventions do not leak hardcoded FL figures
+                code, _, raw = request("/api/surface?name=cohort_ca")
+                self.assertEqual(code, 200)
+                ca_html = json.loads(raw)["html"]
+                self.assertNotIn("53.1%", ca_html)
+                self.assertNotIn("15.5%", ca_html)
+
+                code, _, raw = request("/api/surface?name=interventions&state=CA")
+                self.assertEqual(code, 200)
+                ca_intv_html = json.loads(raw)["html"]
+                self.assertIn("CA Cohort", ca_intv_html)
+                self.assertNotIn("Florida High-Risk Corridor", ca_intv_html)
+
+                # 7. POST /api/commit_proxies and /api/dispatch_outreach
+                code, _, raw = request("/api/commit_proxies", method="POST", body=json.dumps({"proxies": []}).encode())
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(raw)["status"], "NOOP")
+
+                code, _, _ = request("/api/commit_proxies", method="POST", body=json.dumps({"proxies": ["Bad"]}).encode())
+                self.assertEqual(code, 400)
+
+                code, _, raw = request(
+                    "/api/commit_proxies",
+                    method="POST",
+                    body=json.dumps({"proxies": ["PDI_AQI_PM25_Proxy"]}).encode(),
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(raw)["status"], "COMMITTED")
+
+                code, _, raw = request(
+                    "/api/dispatch_outreach",
+                    method="POST",
+                    body=json.dumps({"state": "FL", "age_min": 40, "age_max": 50}).encode(),
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(raw)["status"], "DISPATCHED")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_17_map_generator_corrupt_json_fails_closed(self):
+        """Verify corrupt synthetic_geo_pdi.json raises JSONDecodeError instead of silently falling back."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with open(os.path.join(tmp_dir, "synthetic_geo_pdi.json"), "w", encoding="utf-8") as f:
+                f.write("{corrupt json")
+            with self.assertRaises(json.JSONDecodeError):
+                get_state_risk_data(data_dir=tmp_dir)
+
+    def test_18_plugin_version_and_ascii_cli_demo(self):
+        """Verify plugin.json version is 2.0.0 and run_demo output is cp1252/ASCII safe."""
+        with open(os.path.join(BASE_DIR, "plugin.json"), encoding="utf-8") as f:
+            manifest = json.load(f)
+        self.assertEqual(manifest["version"], "2.0.0")
+
+        buf = io.StringIO()
+        with patch.object(run_demo, "get_nl2sql_engine", return_value=self.nl2sql), \
+             patch.object(run_demo, "get_pie_engine", return_value=self.pie), \
+             patch.object(run_demo, "get_pea_engine", return_value=self.pea), \
+             redirect_stdout(buf):
+            run_demo.run_cuj_1()
+            run_demo.run_cuj_2()
+        output = buf.getvalue()
+        output.encode("cp1252")  # Must encode cleanly on Windows default console encoding
+        self.assertIn("CUJ 1:", output)
+        self.assertIn("CUJ 2:", output)
+
+    def test_19_oss_hygiene_no_internal_codenames(self):
+        """Verify no internal Google codenames appear in public tracked text files."""
+        forbidden = re.compile(
+            "|".join([
+                "jet" + "ski",
+                "anti" + "gravity",
+                r"\bspa" + r"rk\b",
+                r"\bge\s+" + r"app\b",
+                "gemini enterprise " + "app",
+                "goo" + "gle3",
+                r"\bci" + r"tc\b",
+            ]),
+            re.IGNORECASE,
+        )
+        tracked = subprocess.check_output(
+            ["git", "-C", BASE_DIR, "ls-files"], text=True, encoding="utf-8"
+        ).splitlines()
+        offenders = []
+        for rel in tracked:
+            if rel.endswith((".png", ".jpg", ".jpeg", ".gif", ".ico")):
+                continue
+            full = os.path.join(BASE_DIR, rel)
+            with open(full, encoding="utf-8") as f:
+                for lineno, line in enumerate(f, 1):
+                    if "data:image/png;base64," in line:
+                        continue
+                    match = forbidden.search(line)
+                    if match:
+                        offenders.append(f"{rel}:{lineno}: {match.group(0)}")
+        self.assertEqual(offenders, [], f"Internal codename(s) found: {offenders}")
 
 
 if __name__ == "__main__":

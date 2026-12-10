@@ -8,17 +8,53 @@ Executes S1-S3 multi-stage validation:
 """
 
 from typing import Any, Dict, List, Optional
-from engines.mock_pqa import get_pqa_engine
-from engines.mock_database import get_database
-from ui.templates_hitl_approval import get_hitl_approval_surface, render_hitl_approval_a2ui
+from engines.mock_pqa import MockPQAEngine, get_pqa_engine
+from engines.mock_database import MockDatabase, get_database
+from ui.a2ui_catalog import format_a2ui_payload
+from ui.templates_hitl_approval import get_hitl_approval_surface
+
+PROXY_STAT_CATALOG: Dict[str, Dict[str, Any]] = {
+    "PDI_AQI_PM25_Proxy": {
+        "column": "air_quality_proxy",
+        "correlation_r": 0.33,
+        "p_value": 0.0001,
+        "time_stability": 0.89,
+        "vif": 1.18,
+        "zip_values": {"33010": 0.94, "33142": 0.91, "93201": 0.89, "77012": 0.86, "45202": 0.82},
+    },
+    "Structural_Transit_Barrier_Proxy": {
+        "column": "structural_barrier_risk",
+        "correlation_r": 0.31,
+        "p_value": 0.0002,
+        "time_stability": 0.86,
+        "vif": 1.22,
+        "zip_values": {"33010": 0.88, "33142": 0.85, "93201": 0.78, "77012": 0.74, "45202": 0.68},
+    },
+    "Urban_Heat_Island_Vulnerability_Proxy": {
+        "column": "hcc_inefficiency_score",
+        "correlation_r": 0.29,
+        "p_value": 0.0004,
+        "time_stability": 0.84,
+        "vif": 1.15,
+        "zip_values": {"33010": 2.20, "33142": 2.15, "93201": 1.95, "77012": 1.82, "45202": 1.70},
+    },
+}
+
+ZIP_STATE_MAP: Dict[str, str] = {
+    "33010": "FL",
+    "33142": "FL",
+    "93201": "CA",
+    "77012": "TX",
+    "45202": "OH",
+}
 
 
 class MockPEAEngine:
     """Actuarial proxy enrichment, statistical validation, and staging pipeline."""
 
-    def __init__(self):
-        self.pqa = get_pqa_engine()
-        self.db = get_database()
+    def __init__(self, db: Optional[MockDatabase] = None, pqa: Optional[MockPQAEngine] = None):
+        self.pqa = pqa if pqa is not None else get_pqa_engine()
+        self.db = db if db is not None else get_database()
 
     def run_enrichment_pipeline(self, problem_statement: str = "Identify non-clinical ZIP-level drivers of cost not captured by HCC") -> Dict[str, Any]:
         """Runs S1-S3 enrichment pipeline and returns structured validation metrics."""
@@ -34,25 +70,23 @@ class MockPEAEngine:
         }
 
         # S2 Validation: Actuarial Correlation with Unexplained Residual Cost
+        s2_proxies = []
+        for candidate in intake_res["candidates"]:
+            cname = candidate["name"]
+            stats = PROXY_STAT_CATALOG.get(cname)
+            if stats:
+                s2_proxies.append({
+                    "name": cname,
+                    "correlation_r": stats["correlation_r"],
+                    "p_value": stats["p_value"],
+                    "time_stability": stats["time_stability"],
+                    "vif": stats["vif"],
+                })
+
         s2_results = {
             "gate": "S2",
             "status": "PASS",
-            "proxies": [
-                {
-                    "name": "PDI_AQI_PM25_Proxy",
-                    "correlation_r": 0.33,
-                    "p_value": 0.0001,
-                    "time_stability": 0.89,
-                    "vif": 1.18  # Low collinearity
-                },
-                {
-                    "name": "Structural_Transit_Barrier_Proxy",
-                    "correlation_r": 0.31,
-                    "p_value": 0.0002,
-                    "time_stability": 0.86,
-                    "vif": 1.22  # Low collinearity
-                }
-            ],
+            "proxies": s2_proxies,
             "combined_r2_gain_pct": 11.4,
             "unexplained_variance_reduction_pct": 18.2
         }
@@ -65,14 +99,17 @@ class MockPEAEngine:
             "recommended_action": "APPROVE"
         }
 
+        p1 = s2_proxies[0]
+        p2 = s2_proxies[1] if len(s2_proxies) > 1 else s2_proxies[0]
+
         a2ui_messages = get_hitl_approval_surface(
             problem_statement=problem_statement,
-            proxy_1_name="PDI_AQI_PM25_Proxy",
-            proxy_1_corr=0.33,
-            proxy_1_stability=0.89,
-            proxy_2_name="Structural_Transit_Barrier_Proxy",
-            proxy_2_corr=0.31,
-            proxy_2_stability=0.86,
+            proxy_1_name=p1["name"],
+            proxy_1_corr=p1["correlation_r"],
+            proxy_1_stability=p1["time_stability"],
+            proxy_2_name=p2["name"],
+            proxy_2_corr=p2["correlation_r"],
+            proxy_2_stability=p2["time_stability"],
             r2_gain=11.4,
             silhouette_score=0.72
         )
@@ -83,27 +120,40 @@ class MockPEAEngine:
             "s2": s2_results,
             "s3": s3_results,
             "a2ui_messages": a2ui_messages,
-            "a2ui_payload": render_hitl_approval_a2ui(
-                problem_statement=problem_statement
-            )
+            "a2ui_payload": format_a2ui_payload(a2ui_messages)
         }
 
     def commit_approval(self, proxy_names: List[str]) -> Dict[str, Any]:
         """Applies approved candidate proxies into the runtime view V_combined."""
-        # Update proxy weights
-        enriched_proxies = [
-            {"zip": "33010", "state": "FL", "hcc_inefficiency_score": 2.20, "structural_barrier_risk": 0.88, "air_quality_proxy": 0.94},
-            {"zip": "33142", "state": "FL", "hcc_inefficiency_score": 2.15, "structural_barrier_risk": 0.85, "air_quality_proxy": 0.91},
-            {"zip": "93201", "state": "CA", "hcc_inefficiency_score": 1.95, "structural_barrier_risk": 0.78, "air_quality_proxy": 0.89},
-            {"zip": "77012", "state": "TX", "hcc_inefficiency_score": 1.82, "structural_barrier_risk": 0.74, "air_quality_proxy": 0.86},
-            {"zip": "45202", "state": "OH", "hcc_inefficiency_score": 1.70, "structural_barrier_risk": 0.68, "air_quality_proxy": 0.82}
-        ]
-        count = self.db.commit_proxies_to_view(enriched_proxies)
+        if not proxy_names:
+            return {
+                "status": "NOOP",
+                "committed_count": 0,
+                "committed_proxies": [],
+                "view": "V_combined",
+                "message": "No proxy features selected for commit."
+            }
+
+        unique_names = list(dict.fromkeys(proxy_names))
+        unknown = [name for name in unique_names if name not in PROXY_STAT_CATALOG]
+        if unknown:
+            raise ValueError(f"Unknown proxy feature(s): {', '.join(unknown)}")
+
+        updates_by_zip: Dict[str, Dict[str, Any]] = {}
+        for name in unique_names:
+            spec = PROXY_STAT_CATALOG[name]
+            col = spec["column"]
+            for zip_code, val in spec["zip_values"].items():
+                entry = updates_by_zip.setdefault(zip_code, {"zip": zip_code, "state": ZIP_STATE_MAP[zip_code]})
+                entry[col] = val
+
+        count = self.db.commit_proxies_to_view(list(updates_by_zip.values()))
         return {
             "status": "COMMITTED",
             "committed_count": count,
+            "committed_proxies": unique_names,
             "view": "V_combined",
-            "message": f"Successfully committed {len(proxy_names)} proxy features to runtime view V_combined across {count} ZIP clusters."
+            "message": f"Successfully committed {len(unique_names)} proxy feature(s) ({', '.join(unique_names)}) to runtime view V_combined across {count} ZIP clusters."
         }
 
 

@@ -136,10 +136,12 @@ def make_button(
     ctx_list = []
     if action_context:
         for k, v in action_context.items():
-            if isinstance(v, (int, float)):
-                ctx_list.append({"key": k, "value": {"literalNumber": v}})
-            elif isinstance(v, bool):
+            if isinstance(v, bool):
                 ctx_list.append({"key": k, "value": {"literalBoolean": v}})
+            elif isinstance(v, (int, float)):
+                ctx_list.append({"key": k, "value": {"literalNumber": v}})
+            elif isinstance(v, (list, dict)):
+                ctx_list.append({"key": k, "value": {"literalString": json.dumps(v)}})
             else:
                 ctx_list.append({"key": k, "value": {"literalString": str(v)}})
 

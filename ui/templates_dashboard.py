@@ -1,7 +1,7 @@
 """
 Surface 1: Executive Overview & National Heat Map Dashboard.
 Renders Looker-style multi-tile dashboard:
-- KPI Summary Row (Baseline Cost $9,080, Avg Clinical HCC 1.10, Unpriced Risk Gap +$6,400/mbr)
+- KPI Summary Row (5,000 Lives, Baseline Cost $9,080, Avg Clinical HCC 1.10, Unpriced Risk Gap +$3,385/mbr)
 - US National Risk Heat Map image
 - Regional Hot-Spots summary
 - Quick Action buttons for Florida, California drill-downs, and Actuarial Enrichment.
@@ -25,10 +25,10 @@ from ui.a2ui_catalog import (
 
 
 def get_executive_dashboard_surface(
-    total_lives: int = 50000,
+    total_lives: int = 5000,
     baseline_cost: float = 9080.0,
     baseline_hcc: float = 1.10,
-    unpriced_gap: str = "+$6,400/mbr",
+    unpriced_gap: str = "+$3,385/mbr",
     map_image_url: str = "assets/us_risk_heatmap.png"
 ) -> List[Dict[str, Any]]:
     """Builds A2UI v0.8 message array for Surface 1 (Executive Dashboard)."""
@@ -106,17 +106,17 @@ def get_executive_dashboard_surface(
         make_text("hotspots_title", "Identified High-Liability Regional Corridors", usage_hint="h3"),
         make_text(
             "hotspot_1",
-            "🔴 Florida Coast (FL): High particulate pollution & storm exposure (Risk: 0.88 | Unpriced Cost: +$4,820/mbr)",
+            "🔴 Florida Coast (FL): High particulate pollution & storm exposure (Risk: 0.88 | FL 40-50 Gap: +$3,385/mbr)",
             usage_hint="body"
         ),
         make_text(
             "hotspot_2",
-            "🔴 Central Valley (CA): Agricultural dust & PM2.5 particulate burden (Risk: 0.84 | Unpriced Cost: +$3,720/mbr)",
+            "🔴 Gulf Coast (TX): Industrial emissions & transit access barriers (Risk: 0.83 | Mean AQI: 114.1)",
             usage_hint="body"
         ),
         make_text(
             "hotspot_3",
-            "🔴 Gulf Coast (TX): Industrial emissions & transit access barriers (Risk: 0.81 | Unpriced Cost: +$3,320/mbr)",
+            "🔴 Central Valley (CA): Agricultural dust & PM2.5 particulate burden (Risk: 0.82 | Mean AQI: 132.1)",
             usage_hint="body"
         ),
 
