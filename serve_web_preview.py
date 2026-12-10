@@ -4,15 +4,16 @@ Lightweight Web Application Server for Population Health Executive Health Intell
 Interactive interface displaying national geographic risk heat map, cohort drill-downs,
 interactive filter selections, line and bar charts (Chart.js), and AI-generated pricing
 & clinical interventions with deterministic fact-checking.
-Zero cloud dependencies.
+Zero cloud backend dependencies (in-memory SQLite; browser preview loads Tailwind CSS & Chart.js from CDN).
 """
 
+import argparse
+import html as html_lib
 import http.server
 import json
 import os
 import sys
 import urllib.parse
-import numpy as np
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
@@ -22,9 +23,10 @@ from engines.mock_database import get_database
 from engines.mock_nl2sql import get_nl2sql_engine
 from engines.mock_pie import get_pie_engine
 from engines.mock_pea import get_pea_engine
-from ui.templates_dashboard import render_dashboard_a2ui
 
 PORT = 8088
+DEFAULT_HOST = "127.0.0.1"
+MAX_POST_BYTES = 65536
 
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en" class="light">
@@ -246,7 +248,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       applyTheme(currentTheme === 'light' ? 'dark' : 'light');
     }
 
-    async function loadSurface(name, btnElement) {
+    async function loadSurface(name, btnElement, stateParam) {
       if (btnElement) {
         document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
         btnElement.classList.add('active');
@@ -267,9 +269,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
       });
 
-      const res = await fetch('/api/surface?name=' + name);
+      const qs = stateParam ? `&state=${encodeURIComponent(stateParam)}` : '';
+      const res = await fetch('/api/surface?name=' + encodeURIComponent(name) + qs);
       const data = await res.json();
-      document.getElementById('surface-container').innerHTML = data.html;
+      document.getElementById('surface-container').innerHTML = data.html || '<div class="card-base p-6 text-rose-600">Unable to load surface.</div>';
       window.scrollTo({top: 0, behavior: 'smooth'});
 
       if (name === 'dashboard') {
@@ -278,6 +281,50 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         initAnalyticsCharts();
       } else if (name === 'cohort_fl' || name === 'cohort_ca') {
         initCohortCharts(name === 'cohort_fl' ? 'FL' : 'CA');
+      }
+    }
+
+    async function dispatchOutreach(state, ageMin, ageMax) {
+      const btn = document.getElementById('btn-dispatch-outreach');
+      const statusEl = document.getElementById('outreach-status-msg');
+      const res = await fetch('/api/dispatch_outreach', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({state, age_min: ageMin, age_max: ageMax})
+      });
+      const data = await res.json();
+      if (res.ok && statusEl) {
+        statusEl.textContent = data.message;
+        statusEl.classList.remove('hidden');
+        if (btn) {
+          btn.textContent = 'Outreach Dispatched';
+          btn.disabled = true;
+          btn.className = 'px-5 py-2.5 rounded-xl bg-slate-500 text-white font-bold text-xs cursor-not-allowed';
+        }
+      }
+    }
+
+    async function commitHitlProxies(proxies) {
+      const btn = document.getElementById('btn-commit-proxies');
+      const statusEl = document.getElementById('hitl-s3-status');
+      const noteEl = document.getElementById('hitl-s3-note');
+      const res = await fetch('/api/commit_proxies', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({proxies})
+      });
+      const data = await res.json();
+      if (res.ok) {
+        if (statusEl) {
+          statusEl.textContent = data.status + ' (' + data.view + ')';
+          statusEl.className = 'text-lg font-black text-emerald-600 dark:text-emerald-400 mt-1';
+        }
+        if (noteEl) noteEl.textContent = data.message;
+        if (btn) {
+          btn.textContent = 'Committed to V_combined';
+          btn.disabled = true;
+          btn.className = 'px-5 py-2.5 rounded-xl bg-slate-500 text-white font-bold text-xs cursor-not-allowed';
+        }
       }
     }
 
@@ -534,7 +581,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             datasets: [
               {
                 label: 'Target Cohort',
-                data: [139, 93, 14.2, 88],
+                data: [124.65, 96, 16.7, 88],
                 backgroundColor: '#ef4444',
                 borderRadius: 6
               },
@@ -558,6 +605,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             }
           }
         });
+      }
+      if (document.getElementById('filter-state')) {
+        await applyDynamicFilter();
       }
     }
 
@@ -595,8 +645,96 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 
-class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
+class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
     """HTTP request handler providing API endpoints, chart data, and interactive surfaces."""
+
+    def _send_json(self, status_code: int, payload: dict):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, status_code: int, content: str):
+        body = content.encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_HEAD(self):
+        self.send_response(405)
+        self.send_header("Allow", "GET, POST")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path not in ("/api/commit_proxies", "/api/dispatch_outreach"):
+            self._send_json(404, {"error": "Endpoint not found"})
+            return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"error": "Invalid Content-Length header"})
+            return
+
+        if content_length < 0 or content_length > MAX_POST_BYTES:
+            self._send_json(413, {"error": "Payload too large"})
+            return
+
+        raw_body = self.rfile.read(content_length) if content_length else b"{}"
+        try:
+            body = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"error": "Request body must be valid JSON"})
+            return
+
+        if not isinstance(body, dict):
+            self._send_json(400, {"error": "JSON body must be an object"})
+            return
+
+        if path == "/api/commit_proxies":
+            proxies = body.get("proxies", [])
+            if not isinstance(proxies, list) or not all(isinstance(p, str) for p in proxies):
+                self._send_json(400, {"error": "proxies must be a list of strings"})
+                return
+            try:
+                result = get_pea_engine().commit_approval(proxies)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, result)
+            return
+
+        if path == "/api/dispatch_outreach":
+            state = str(body.get("state", "FL")).strip().upper() or "FL"
+            try:
+                age_min = int(body.get("age_min", 40))
+                age_max = int(body.get("age_max", 50))
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "age_min and age_max must be integers"})
+                return
+            if age_min < 0 or age_max < 0 or age_min > age_max:
+                self._send_json(400, {"error": "age_min and age_max must define a valid non-negative range"})
+                return
+            summary = get_database().get_cohort_summary(state=state, age_min=age_min, age_max=age_max)
+            self._send_json(200, {
+                "status": "DISPATCHED",
+                "state": state,
+                "cohort_n": summary["cohort_n"],
+                "message": f"Clinical outreach queued for {summary['cohort_n']:,} members in {state} (Age {age_min}-{age_max})."
+            })
+            return
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -604,47 +742,68 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
 
         if path in ["/", "/index.html"]:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            self.end_headers()
-            self.wfile.write(HTML_TEMPLATE.encode())
+            self._send_html(200, HTML_TEMPLATE)
             return
 
         if path.startswith("/assets/"):
-            filename = os.path.basename(path)
-            asset_file = os.path.join(BASE_DIR, "assets", filename)
-            if os.path.exists(asset_file):
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                self.end_headers()
-                with open(asset_file, "rb") as f:
-                    self.wfile.write(f.read())
+            rel_name = path[len("/assets/"):]
+            assets_root = os.path.realpath(os.path.join(BASE_DIR, "assets"))
+            if (
+                not rel_name
+                or "/" in rel_name
+                or "\\" in rel_name
+                or not rel_name.lower().endswith(".png")
+            ):
+                self._send_json(404, {"error": "Asset not found"})
                 return
-            else:
-                self.send_error(404, "Asset not found")
+            asset_file = os.path.realpath(os.path.join(assets_root, rel_name))
+            if not asset_file.startswith(assets_root + os.sep) or not os.path.isfile(asset_file):
+                self._send_json(404, {"error": "Asset not found"})
                 return
+            with open(asset_file, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
 
         if path == "/api/surface":
             name = query.get("name", ["dashboard"])[0]
-            resp = self._get_surface_response(name)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(resp).encode())
+            state_param = query.get("state", ["FL"])[0]
+            resp = self._get_surface_response(name, state_param=state_param)
+            if resp is None:
+                self._send_json(404, {"error": f"Unknown surface: {name}"})
+                return
+            self._send_json(200, resp)
             return
 
         if path == "/api/filter_cohort":
-            state = query.get("state", ["FL"])[0]
-            age_min = int(query.get("age_min", [40])[0])
-            age_max = int(query.get("age_max", [50])[0])
-            condition = query.get("condition", [""])[0] or None
-            risk_tier = query.get("risk_tier", [""])[0] or None
+            state = query.get("state", ["FL"])[0].strip().upper()
+            try:
+                age_min = int(query.get("age_min", ["40"])[0])
+                age_max = int(query.get("age_max", ["50"])[0])
+            except ValueError:
+                self._send_json(400, {"error": "age_min and age_max must be valid integers"})
+                return
+
+            if age_min < 0 or age_max > 120 or age_min > age_max:
+                self._send_json(400, {"error": "age_min and age_max must be within 0..120 with age_min <= age_max"})
+                return
+
+            condition = query.get("condition", [""])[0].strip() or None
+            risk_tier = query.get("risk_tier", [""])[0].strip() or None
 
             min_risk = None
+            min_aqi = None
             if risk_tier == "high_pm25":
-                min_risk = 0.70
+                min_aqi = 100.0
             elif risk_tier == "extreme":
                 min_risk = 0.80
+            elif risk_tier is not None:
+                self._send_json(400, {"error": f"Unsupported risk_tier: {risk_tier}"})
+                return
 
             db = get_database()
             summary = db.get_cohort_summary(
@@ -652,12 +811,10 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
                 age_min=age_min,
                 age_max=age_max,
                 condition=condition,
-                min_risk=min_risk
+                min_risk=min_risk,
+                min_aqi=min_aqi,
             )
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"summary": summary}).encode())
+            self._send_json(200, {"summary": summary})
             return
 
         if path == "/api/chart_data":
@@ -679,52 +836,59 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
             elif chart_type == "age_gradient":
                 data = db.get_age_gradient_data(state=state)
             else:
-                data = {}
+                self._send_json(400, {"error": f"Unknown chart type: {chart_type}"})
+                return
 
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(data).encode())
+            self._send_json(200, data)
             return
 
-        self.send_error(404)
+        self._send_json(404, {"error": "Not found"})
 
-    def _get_surface_response(self, name: str) -> dict:
+    def _get_surface_response(self, name: str, state_param: str = "FL"):
         db = get_database()
         nl2sql = get_nl2sql_engine()
         pie = get_pie_engine()
         pea = get_pea_engine()
 
         if name == "dashboard":
-            html = """
+            all_summary = db.get_cohort_summary(state=None, age_min=None, age_max=None)
+            fl_summary = db.get_cohort_summary(state="FL", age_min=40, age_max=50)
+            state_aggs = db.get_state_aggregates()
+            agg_map = {r["state"]: r for r in state_aggs}
+            fl_agg = agg_map.get("FL", {"mean_risk": 0.88, "mean_aqi": 135.5, "median_cost": 10796})
+            ca_agg = agg_map.get("CA", {"mean_risk": 0.82, "mean_aqi": 132.1, "median_cost": 8920})
+            tx_agg = agg_map.get("TX", {"mean_risk": 0.83, "mean_aqi": 114.1, "median_cost": 8783})
+            fl_zips = html_lib.escape(", ".join(fl_summary.get("top_zips") or ["33010", "33142"]))
+
+            html = f"""
             <div class="space-y-6">
               <!-- KPI Summary Row -->
               <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div class="card-base p-5 rounded-2xl">
                   <div class="text-xs font-bold text-slate-500 uppercase tracking-wider">Monitored Lives</div>
-                  <div class="text-3xl font-black text-slate-900 dark:text-white mt-1">50,000</div>
+                  <div class="text-3xl font-black text-slate-900 dark:text-white mt-1">{all_summary['cohort_n']:,}</div>
                   <div class="text-xs text-slate-500 mt-1 flex items-center gap-1.5">
                     <span class="inline-block w-2 h-2 rounded-full bg-emerald-500"></span>
-                    15 States Active Coverage
+                    {len(state_aggs)} States Active Coverage
                   </div>
                 </div>
 
                 <div class="card-base p-5 rounded-2xl">
                   <div class="text-xs font-bold text-slate-500 uppercase tracking-wider">Baseline Median Cost</div>
-                  <div class="text-3xl font-black text-slate-900 dark:text-white mt-1">$9,080</div>
+                  <div class="text-3xl font-black text-slate-900 dark:text-white mt-1">${all_summary['baseline_cost']:,.0f}</div>
                   <div class="text-xs text-slate-500 mt-1">National annual incurred claims</div>
                 </div>
 
                 <div class="card-base p-5 rounded-2xl">
                   <div class="text-xs font-bold text-slate-500 uppercase tracking-wider">CMS-HCC Risk Baseline</div>
-                  <div class="text-3xl font-black text-slate-900 dark:text-white mt-1">1.10</div>
+                  <div class="text-3xl font-black text-slate-900 dark:text-white mt-1">{all_summary['baseline_hcc']:.2f}</div>
                   <div class="text-xs text-slate-500 mt-1">CMS clinical demographic baseline</div>
                 </div>
 
                 <div class="card-base p-5 rounded-2xl bg-gradient-to-br from-rose-50 to-orange-50 dark:from-red-950/30 dark:to-slate-900 border-rose-200/80 dark:border-red-900/50">
                   <div class="text-xs font-bold text-rose-700 dark:text-rose-400 uppercase tracking-wider">Unpriced Risk Gap</div>
-                  <div class="text-3xl font-black text-rose-600 dark:text-rose-400 mt-1">+$6,400<span class="text-sm font-normal text-rose-500">/mbr</span></div>
-                  <div class="text-xs text-rose-700/80 dark:text-rose-300 mt-1">Top-quartile environmental exposure</div>
+                  <div class="text-3xl font-black text-rose-600 dark:text-rose-400 mt-1">+${fl_summary['unpriced_liability']:,.0f}<span class="text-sm font-normal text-rose-500">/mbr</span></div>
+                  <div class="text-xs text-rose-700/80 dark:text-rose-300 mt-1">FL Age 40–50 paradox cohort (N={fl_summary['cohort_n']:,})</div>
                 </div>
               </div>
 
@@ -760,30 +924,30 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
                       <div class="p-3.5 rounded-xl bg-rose-50/60 dark:bg-slate-900 border border-rose-200/80 dark:border-red-950 hover:border-rose-300 transition">
                         <div class="flex justify-between items-start">
                           <span class="text-xs font-bold text-rose-700 dark:text-rose-400">🔴 Florida Coast (FL)</span>
-                          <span class="text-xs font-bold text-rose-600 dark:text-rose-300">Risk: 0.88</span>
+                          <span class="text-xs font-bold text-rose-600 dark:text-rose-300">Risk: {fl_agg['mean_risk']:.2f}</span>
                         </div>
-                        <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">High PM2.5 & storm vulnerability in Miami-Dade (33010, 33142).</p>
-                        <div class="text-xs text-slate-500 mt-1">Liability Gap: <strong class="text-rose-600 dark:text-rose-400">+$4,820/mbr</strong></div>
+                        <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">High PM2.5 (AQI {fl_agg['mean_aqi']:.1f}) &amp; storm vulnerability in Miami-Dade ({fl_zips}).</p>
+                        <div class="text-xs text-slate-500 mt-1">FL 40–50 Gap: <strong class="text-rose-600 dark:text-rose-400">+${fl_summary['unpriced_liability']:,.0f}/mbr</strong></div>
                       </div>
 
                       <!-- Hotspot 2 -->
                       <div class="p-3.5 rounded-xl bg-orange-50/60 dark:bg-slate-900 border border-orange-200/80 dark:border-slate-800 hover:border-orange-300 transition">
                         <div class="flex justify-between items-start">
                           <span class="text-xs font-bold text-orange-700 dark:text-orange-400">🔴 Central Valley (CA)</span>
-                          <span class="text-xs font-bold text-orange-600 dark:text-orange-300">Risk: 0.84</span>
+                          <span class="text-xs font-bold text-orange-600 dark:text-orange-300">Risk: {ca_agg['mean_risk']:.2f}</span>
                         </div>
-                        <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">Agricultural particulate burden in Fresno (93201, 93706).</p>
-                        <div class="text-xs text-slate-500 mt-1">Liability Gap: <strong class="text-orange-600 dark:text-orange-400">+$3,720/mbr</strong></div>
+                        <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">Agricultural particulate burden in Fresno (Mean AQI: {ca_agg['mean_aqi']:.1f}).</p>
+                        <div class="text-xs text-slate-500 mt-1">State Median Claims: <strong class="text-orange-600 dark:text-orange-400">${ca_agg['median_cost']:,.0f}/mbr</strong></div>
                       </div>
 
                       <!-- Hotspot 3 -->
                       <div class="p-3.5 rounded-xl bg-amber-50/60 dark:bg-slate-900 border border-amber-200/80 dark:border-slate-800 hover:border-amber-300 transition">
                         <div class="flex justify-between items-start">
                           <span class="text-xs font-bold text-amber-700 dark:text-amber-400">🔴 Gulf Coast (TX)</span>
-                          <span class="text-xs font-bold text-amber-600 dark:text-amber-300">Risk: 0.81</span>
+                          <span class="text-xs font-bold text-amber-600 dark:text-amber-300">Risk: {tx_agg['mean_risk']:.2f}</span>
                         </div>
-                        <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">Industrial emissions corridor in Harris County (77012, 77502).</p>
-                        <div class="text-xs text-slate-500 mt-1">Liability Gap: <strong class="text-amber-600 dark:text-amber-400">+$3,320/mbr</strong></div>
+                        <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">Industrial emissions corridor in Harris County (Mean AQI: {tx_agg['mean_aqi']:.1f}).</p>
+                        <div class="text-xs text-slate-500 mt-1">State Median Claims: <strong class="text-amber-600 dark:text-amber-400">${tx_agg['median_cost']:,.0f}/mbr</strong></div>
                       </div>
                     </div>
                   </div>
@@ -805,7 +969,7 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
                 <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
                     <h3 class="text-base font-bold text-slate-900 dark:text-white">State-by-State Incurred Claims vs National Baseline</h3>
-                    <p class="text-xs text-slate-500">Interactive comparison across all 15 active monitoring states (Green dashed line = $9,080 National Baseline)</p>
+                    <p class="text-xs text-slate-500">Interactive comparison across all {len(state_aggs)} active monitoring states (Green dashed line = ${all_summary['baseline_cost']:,.0f} National Baseline)</p>
                   </div>
                   <span class="text-xs font-semibold px-3 py-1 rounded-full bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
                     Live SQLite Aggregation
@@ -820,7 +984,8 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
             return {"html": html}
 
         elif name == "analytics":
-            html = """
+            fl_init = db.get_cohort_summary(state="FL", age_min=40, age_max=50)
+            html = f"""
             <div class="space-y-6">
               
               <!-- Interactive Filter Controls Toolbar -->
@@ -856,20 +1021,20 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
                     <label class="text-xs font-bold text-slate-700 dark:text-slate-300">State / Region</label>
                     <select id="filter-state" onchange="applyDynamicFilter()" class="w-full text-xs font-semibold p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:outline-none">
                       <option value="FL" selected>Florida (FL) — High Risk 0.88</option>
-                      <option value="CA">California (CA) — High Risk 0.84</option>
-                      <option value="TX">Texas (TX) — High Risk 0.81</option>
+                      <option value="CA">California (CA) — High Risk 0.82</option>
+                      <option value="TX">Texas (TX) — High Risk 0.83</option>
                       <option value="OH">Ohio (OH) — High Risk 0.78</option>
-                      <option value="GA">Georgia (GA) — Med-High 0.68</option>
-                      <option value="NC">North Carolina (NC) — Med-High 0.64</option>
-                      <option value="AZ">Arizona (AZ) — Med-High 0.62</option>
-                      <option value="MI">Michigan (MI) — Med-High 0.58</option>
-                      <option value="NY">New York (NY) — Moderate 0.48</option>
-                      <option value="PA">Pennsylvania (PA) — Moderate 0.45</option>
+                      <option value="GA">Georgia (GA) — Med-High 0.70</option>
+                      <option value="NC">North Carolina (NC) — Med-High 0.61</option>
+                      <option value="AZ">Arizona (AZ) — Med-High 0.60</option>
+                      <option value="MI">Michigan (MI) — Med-High 0.55</option>
+                      <option value="NY">New York (NY) — Moderate 0.46</option>
+                      <option value="PA">Pennsylvania (PA) — Moderate 0.44</option>
                       <option value="IL">Illinois (IL) — Moderate 0.41</option>
-                      <option value="CO">Colorado (CO) — Low Risk 0.28</option>
-                      <option value="MN">Minnesota (MN) — Low Risk 0.25</option>
-                      <option value="NH">New Hampshire (NH) — Low Risk 0.22</option>
-                      <option value="VT">Vermont (VT) — Low Risk 0.18</option>
+                      <option value="CO">Colorado (CO) — Low Risk 0.26</option>
+                      <option value="MN">Minnesota (MN) — Low Risk 0.27</option>
+                      <option value="NH">New Hampshire (NH) — Low Risk 0.24</option>
+                      <option value="VT">Vermont (VT) — Low Risk 0.19</option>
                       <option value="ALL">All States Combined (National)</option>
                     </select>
                   </div>
@@ -913,31 +1078,31 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
               <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                 <div class="card-base p-4 rounded-xl">
                   <div class="text-[11px] font-bold text-slate-500 uppercase">Filtered Members</div>
-                  <div id="kpi-cohort-n" class="text-xl font-black text-slate-900 dark:text-white mt-1">261 Mbrs</div>
+                  <div id="kpi-cohort-n" class="text-xl font-black text-slate-900 dark:text-white mt-1">{fl_init['cohort_n']:,} Mbrs</div>
                 </div>
                 <div class="card-base p-4 rounded-xl">
                   <div class="text-[11px] font-bold text-slate-500 uppercase">Median Claims Cost</div>
-                  <div id="kpi-median-cost" class="text-xl font-black text-rose-600 dark:text-rose-400 mt-1">$13,900</div>
-                  <div id="badge-cost-delta" class="text-[10px] text-rose-600 font-bold mt-0.5">▲ +53.1% vs Baseline</div>
+                  <div id="kpi-median-cost" class="text-xl font-black text-rose-600 dark:text-rose-400 mt-1">${fl_init['median_cost']:,.0f}</div>
+                  <div id="badge-cost-delta" class="text-[10px] text-rose-600 font-bold mt-0.5">▲ +{fl_init['cost_delta_pct']:.1f}% vs Baseline</div>
                 </div>
                 <div class="card-base p-4 rounded-xl">
                   <div class="text-[11px] font-bold text-slate-500 uppercase">CMS-HCC Clinical</div>
-                  <div id="kpi-mean-hcc" class="text-xl font-black text-amber-600 dark:text-amber-400 mt-1">0.93</div>
-                  <div id="badge-hcc-delta" class="text-[10px] text-amber-600 font-bold mt-0.5">▼ -15.5% (Paradox)</div>
+                  <div id="kpi-mean-hcc" class="text-xl font-black text-amber-600 dark:text-amber-400 mt-1">{fl_init['mean_hcc']:.2f}</div>
+                  <div id="badge-hcc-delta" class="text-[10px] text-amber-600 font-bold mt-0.5">▼ {fl_init['hcc_delta_pct']:.1f}% (Paradox)</div>
                 </div>
                 <div class="card-base p-4 rounded-xl">
                   <div class="text-[11px] font-bold text-slate-500 uppercase">COPD Prevalence</div>
-                  <div id="kpi-copd-prev" class="text-xl font-black text-slate-900 dark:text-white mt-1">14.2%</div>
-                  <div class="text-[10px] text-slate-500 mt-0.5">vs 8.2% Baseline</div>
+                  <div id="kpi-copd-prev" class="text-xl font-black text-slate-900 dark:text-white mt-1">{fl_init['copd_prevalence']*100:.1f}%</div>
+                  <div class="text-[10px] text-slate-500 mt-0.5">vs {fl_init['baseline_copd']*100:.1f}% Baseline</div>
                 </div>
                 <div class="card-base p-4 rounded-xl">
                   <div class="text-[11px] font-bold text-slate-500 uppercase">Environmental Risk</div>
-                  <div id="kpi-env-risk" class="text-xl font-black text-slate-900 dark:text-white mt-1">0.88</div>
+                  <div id="kpi-env-risk" class="text-xl font-black text-slate-900 dark:text-white mt-1">{fl_init['composite_risk']:.2f}</div>
                   <div class="text-[10px] text-slate-500 mt-0.5">Index (0.0–1.0)</div>
                 </div>
                 <div class="card-base p-4 rounded-xl bg-blue-50/50 dark:bg-blue-950/20 border-blue-200 dark:border-blue-900/50">
                   <div class="text-[11px] font-bold text-blue-700 dark:text-blue-300 uppercase">Unpriced Gap</div>
-                  <div id="kpi-liab-gap" class="text-xl font-black text-blue-700 dark:text-blue-400 mt-1">+$4,820</div>
+                  <div id="kpi-liab-gap" class="text-xl font-black text-blue-700 dark:text-blue-400 mt-1">+${fl_init['unpriced_liability']:,.0f}</div>
                   <div class="text-[10px] text-blue-600 dark:text-blue-300 mt-0.5">per member / yr</div>
                 </div>
               </div>
@@ -1018,7 +1183,7 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
                   <h4 class="text-sm font-bold text-slate-900 dark:text-white">Ready to proceed with tailored intervention workflows?</h4>
                   <p class="text-xs text-slate-500 dark:text-slate-400">Generate dual-persona pricing loading memos and proactive telehealth outreach campaigns.</p>
                 </div>
-                <button onclick="loadSurface('interventions')" class="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md shadow-blue-600/20 transition whitespace-nowrap">
+                <button onclick="loadSurface('interventions', null, document.getElementById('filter-state').value)" class="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md shadow-blue-600/20 transition whitespace-nowrap">
                   Generate Interventions →
                 </button>
               </div>
@@ -1031,8 +1196,16 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
             st = "FL" if name == "cohort_fl" else "CA"
             res = nl2sql.resolve_cohort(f"{st} members age 40 to 50", state=st, age_min=40, age_max=50)
             s = res["summary"]
-            zips = "33010, 33142 (Miami-Dade / Hialeah)" if st == "FL" else "93201, 93706 (Fresno / Central Valley)"
-            
+            zips = html_lib.escape(", ".join(s.get("top_zips") or [])) or "All ZIPs"
+            cost_dir = "higher" if s["cost_delta_pct"] >= 0 else "lower"
+            hcc_dir = "lower" if s["hcc_delta_pct"] < 0 else "higher"
+            is_paradox = s["cost_delta_pct"] > 0 and s["hcc_delta_pct"] < 0
+            insight_heading = "Actuarial Paradox Insight" if is_paradox else "Cohort Cost vs. Clinical Profile"
+            cost_sign = "▲ +" if s["cost_delta_pct"] >= 0 else "▼ "
+            hcc_sign = "▲ +" if s["hcc_delta_pct"] >= 0 else "▼ "
+            copd_sign = "▲ +" if s["copd_delta_pct"] >= 0 else "▼ "
+            risk_sign = "▲ +" if s["risk_delta_pct"] >= 0 else "▼ "
+
             html = f"""
             <div class="space-y-6">
               <!-- Cohort Header -->
@@ -1045,11 +1218,11 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
                     <span class="text-xs text-slate-500 font-mono">Cohort ID: {st}_40_50</span>
                   </div>
                   <h2 class="text-2xl font-black text-slate-900 dark:text-white mt-1.5">{st} High-Risk Corridor (Age 40–50)</h2>
-                  <p class="text-xs text-slate-500 mt-0.5">Target Population: <strong class="text-slate-700 dark:text-slate-200">N={s['cohort_n']} Members</strong> | Filtered ZIPs: <strong class="text-slate-700 dark:text-slate-200">{zips}</strong></p>
+                  <p class="text-xs text-slate-500 mt-0.5">Target Population: <strong class="text-slate-700 dark:text-slate-200">N={s['cohort_n']} Members</strong> | Top ZIPs: <strong class="text-slate-700 dark:text-slate-200">{zips}</strong></p>
                 </div>
                 
                 <div class="flex flex-wrap gap-2">
-                  <button onclick="loadSurface('interventions')" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-md shadow-emerald-600/20 transition">
+                  <button onclick="loadSurface('interventions', null, '{st}')" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-md shadow-emerald-600/20 transition">
                     Generate Interventions →
                   </button>
                   <button onclick="loadSurface('analytics')" class="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs border border-slate-200 dark:border-slate-700 transition">
@@ -1060,42 +1233,37 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
 
               <!-- Side-by-Side Comparison Tiles -->
               <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                <!-- Tile 1 -->
                 <div class="card-base p-5 rounded-2xl space-y-1.5">
                   <div class="text-xs font-bold text-slate-500 uppercase tracking-wider">Median Incurred Claims</div>
                   <div class="text-2xl font-black text-rose-600 dark:text-rose-400">${s['median_cost']:,.0f}</div>
                   <div class="text-xs text-slate-500">vs ${s['baseline_cost']:,.0f} baseline</div>
-                  <span class="inline-block text-xs px-2.5 py-0.5 rounded-full badge-high font-bold">▲ +{s['cost_delta_pct']}% Disparity</span>
+                  <span class="inline-block text-xs px-2.5 py-0.5 rounded-full badge-high font-bold">{cost_sign}{s['cost_delta_pct']:.1f}% vs Baseline</span>
                 </div>
 
-                <!-- Tile 2 -->
                 <div class="card-base p-5 rounded-2xl space-y-1.5">
                   <div class="text-xs font-bold text-slate-500 uppercase tracking-wider">CMS-HCC Clinical Score</div>
                   <div class="text-2xl font-black text-amber-600 dark:text-amber-400">{s['mean_hcc']:.2f}</div>
                   <div class="text-xs text-slate-500">vs {s['baseline_hcc']:.2f} baseline</div>
-                  <span class="inline-block text-xs px-2.5 py-0.5 rounded-full badge-paradox font-bold">▼ {s['hcc_delta_pct']}% Paradoxical Lower</span>
+                  <span class="inline-block text-xs px-2.5 py-0.5 rounded-full badge-paradox font-bold">{hcc_sign}{s['hcc_delta_pct']:.1f}% Clinical Risk</span>
                 </div>
 
-                <!-- Tile 3 -->
                 <div class="card-base p-5 rounded-2xl space-y-1.5">
                   <div class="text-xs font-bold text-slate-500 uppercase tracking-wider">COPD / Respiratory Rate</div>
                   <div class="text-2xl font-black text-slate-900 dark:text-white">{s['copd_prevalence']*100:.1f}%</div>
                   <div class="text-xs text-slate-500">vs {s['baseline_copd']*100:.1f}% baseline</div>
-                  <span class="inline-block text-xs px-2.5 py-0.5 rounded-full badge-high font-bold">▲ +{s['copd_delta_pct']}% Relative Rate</span>
+                  <span class="inline-block text-xs px-2.5 py-0.5 rounded-full badge-high font-bold">{copd_sign}{s['copd_delta_pct']:.1f}% Relative Rate</span>
                 </div>
 
-                <!-- Tile 4 -->
                 <div class="card-base p-5 rounded-2xl space-y-1.5">
                   <div class="text-xs font-bold text-slate-500 uppercase tracking-wider">Environmental Risk Index</div>
                   <div class="text-2xl font-black text-slate-900 dark:text-white">{s['composite_risk']:.2f}</div>
-                  <div class="text-xs text-slate-500">vs {s['baseline_risk']:.2f} baseline</div>
-                  <span class="inline-block text-xs px-2.5 py-0.5 rounded-full badge-high font-bold">▲ +{s['risk_delta_pct']}% Above Normal</span>
+                  <div class="text-xs text-slate-500">vs {s['baseline_risk']:.2f} reference benchmark</div>
+                  <span class="inline-block text-xs px-2.5 py-0.5 rounded-full badge-high font-bold">{risk_sign}{s['risk_delta_pct']:.1f}% vs Benchmark</span>
                 </div>
               </div>
 
               <!-- Paradox Callout & Regional Hotspots Chart -->
               <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                <!-- Regional Zoom Image (2 Columns) -->
                 <div class="card-base p-6 rounded-2xl lg:col-span-2 space-y-3">
                   <h3 class="text-base font-bold text-slate-900 dark:text-white">Regional Hot-Spot Breakdown</h3>
                   <p class="text-xs text-slate-500">Comparative microclimate environmental indices across high-liability regional corridors</p>
@@ -1104,20 +1272,19 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
                   </div>
                 </div>
 
-                <!-- Actuarial Paradox Insight (1 Column) -->
                 <div class="card-base p-6 rounded-2xl space-y-4 bg-gradient-to-br from-amber-50/60 to-orange-50/40 dark:from-amber-950/20 dark:to-slate-900 border-amber-200/80 dark:border-amber-900/40">
                   <div class="flex items-center gap-2 text-amber-700 dark:text-amber-400">
                     <span class="text-lg">⚠️</span>
-                    <h3 class="text-base font-bold">Actuarial Paradox Insight</h3>
+                    <h3 class="text-base font-bold">{insight_heading}</h3>
                   </div>
                   <p class="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                    Members in this cohort exhibit <strong class="text-rose-600 dark:text-rose-400">53.1% higher median claims costs</strong> despite registering a <strong class="text-amber-700 dark:text-amber-300">15.5% lower CMS-HCC score</strong>.
+                    Members in this {st} cohort (N={s['cohort_n']:,}) exhibit <strong class="text-rose-600 dark:text-rose-400">{abs(s['cost_delta_pct']):.1f}% {cost_dir} median claims costs</strong> alongside a <strong class="text-amber-700 dark:text-amber-300">{abs(s['hcc_delta_pct']):.1f}% {hcc_dir} CMS-HCC score</strong>.
                   </p>
                   <div class="p-3.5 rounded-xl bg-white dark:bg-slate-950/70 border border-amber-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 space-y-2">
-                    <div class="font-bold text-slate-900 dark:text-slate-200">Root Cause Identified:</div>
-                    <p>Elevated microclimate particulate pollution (AQI PM2.5 > 135) combined with structural transit barriers causes frequent unmanaged respiratory exacerbations and avoidable emergency utilization.</p>
+                    <div class="font-bold text-slate-900 dark:text-slate-200">Exposure Context:</div>
+                    <p>Mean microclimate particulate exposure is AQI PM2.5 {s['mean_aqi']:.1f} with composite environmental risk {s['composite_risk']:.2f} across ZIPs {zips}.</p>
                   </div>
-                  <button onclick="loadSurface('interventions')" class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-md shadow-emerald-600/20 transition">
+                  <button onclick="loadSurface('interventions', null, '{st}')" class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-md shadow-emerald-600/20 transition">
                     Generate Interventions →
                   </button>
                 </div>
@@ -1127,8 +1294,19 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
             return {"html": html}
 
         elif name == "interventions":
-            summary = db.get_cohort_summary(state="FL", age_min=40, age_max=50)
-            intv_res = pie.generate_interventions(cohort_summary=summary, state="FL", age_min=40, age_max=50)
+            st = (state_param or "FL").strip().upper()
+            if st == "ALL":
+                st = "FL"
+            summary = db.get_cohort_summary(state=st, age_min=40, age_max=50)
+            intv_res = pie.generate_interventions(cohort_summary=summary, state=st, age_min=40, age_max=50)
+            loading_val = summary["unpriced_liability"]
+            fc = intv_res["fact_checking"]
+            safe_st = html_lib.escape(st)
+            safe_pricing_action = html_lib.escape(intv_res["pricing_intervention"]["primary_action"])
+            safe_clinical_action = html_lib.escape(intv_res["clinical_intervention"]["primary_action"])
+            safe_margin = html_lib.escape(intv_res["pricing_intervention"]["margin_protection"])
+            safe_zips = html_lib.escape(", ".join(intv_res["pricing_intervention"]["target_zips"]) or f"{st} ZIPs")
+            back_surface = "cohort_ca" if st == "CA" else "cohort_fl"
 
             html = f"""
             <div class="space-y-6">
@@ -1141,19 +1319,20 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
                     </span>
                     <span class="text-xs text-slate-500">Dual-Persona Recommendations</span>
                   </div>
-                  <h2 class="text-2xl font-black text-slate-900 dark:text-white mt-1.5">Actionable Interventions: Florida High-Risk Corridor</h2>
-                  <p class="text-xs text-slate-500 mt-0.5">Deterministic Population Insights Engine with Real-Time Fact Verification</p>
+                  <h2 class="text-2xl font-black text-slate-900 dark:text-white mt-1.5">Actionable Interventions: {safe_st} Cohort (Age 40–50)</h2>
+                  <p class="text-xs text-slate-500 mt-0.5">Deterministic Population Insights Engine with Real-Time Fact Verification (N={summary['cohort_n']:,})</p>
                 </div>
                 
                 <div class="flex flex-wrap gap-2">
-                  <button onclick="alert('Clinical campaign dispatched successfully for 261 targeted members!')" class="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md shadow-blue-600/20 transition">
+                  <button id="btn-dispatch-outreach" onclick="dispatchOutreach('{safe_st}', 40, 50)" class="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md shadow-blue-600/20 transition">
                     Dispatch Clinical Outreach
                   </button>
-                  <button onclick="loadSurface('cohort_fl')" class="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold text-xs border border-slate-200 dark:border-slate-700 transition">
+                  <button onclick="loadSurface('{back_surface}')" class="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold text-xs border border-slate-200 dark:border-slate-700 transition">
                     Back to Cohort
                   </button>
                 </div>
               </div>
+              <div id="outreach-status-msg" class="hidden card-base p-3.5 rounded-xl badge-pass text-xs font-semibold"></div>
 
               <!-- Dual Persona Interventions Grid -->
               <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -1170,22 +1349,22 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
                   </div>
 
                   <p class="text-xs text-slate-700 dark:text-slate-200 font-medium leading-relaxed">
-                    {intv_res['pricing_intervention']['primary_action']}
+                    {safe_pricing_action}
                   </p>
 
                   <div class="grid grid-cols-2 gap-3 pt-1">
                     <div class="p-3.5 rounded-xl bg-white dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800">
                       <div class="text-xs text-slate-500">Target Premium Adjustment</div>
-                      <div class="text-lg font-black text-blue-600 dark:text-blue-400 mt-0.5">+$6,400 / mbr / yr</div>
+                      <div class="text-lg font-black text-blue-600 dark:text-blue-400 mt-0.5">+${loading_val:,.0f} / mbr / yr</div>
                     </div>
                     <div class="p-3.5 rounded-xl bg-white dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800">
                       <div class="text-xs text-slate-500">Portfolio Margin Protection</div>
-                      <div class="text-lg font-black text-emerald-600 dark:text-emerald-400 mt-0.5">{intv_res['pricing_intervention']['margin_protection']}</div>
+                      <div class="text-lg font-black text-emerald-600 dark:text-emerald-400 mt-0.5">{safe_margin}</div>
                     </div>
                   </div>
 
                   <div class="text-xs text-slate-600 dark:text-slate-400 bg-white/80 dark:bg-slate-900/60 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800">
-                    <strong class="text-slate-800 dark:text-slate-300">Actuarial Rationale:</strong> Closes the 53.1% claims gap uncaptured by baseline CMS-HCC demographic risk adjusters in high-exposure ZIP codes.
+                    <strong class="text-slate-800 dark:text-slate-300">Actuarial Rationale:</strong> Calibrated to the {summary['cost_delta_pct']:+.1f}% median claims delta vs. national baseline across ZIPs {safe_zips}.
                   </div>
                 </div>
 
@@ -1202,7 +1381,7 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
                   </div>
 
                   <p class="text-xs text-slate-700 dark:text-slate-200 font-medium leading-relaxed">
-                    {intv_res['clinical_intervention']['primary_action']}
+                    {safe_clinical_action}
                   </p>
 
                   <div class="space-y-2 text-xs text-slate-700 dark:text-slate-300">
@@ -1225,42 +1404,40 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
 
               <!-- Fact Checking & AutoRater Scorecard -->
               <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                <!-- Fact Checking Card -->
                 <div class="card-base p-5 rounded-2xl space-y-2">
                   <div class="flex items-center justify-between">
                     <div class="flex items-center gap-2">
                       <span class="text-emerald-600 font-bold">✓</span>
                       <h4 class="text-sm font-bold text-slate-900 dark:text-slate-200">Deterministic Fact-Check Verification</h4>
                     </div>
-                    <span class="text-xs px-2.5 py-0.5 rounded-full badge-pass font-bold">100% MATCH</span>
+                    <span class="text-xs px-2.5 py-0.5 rounded-full badge-pass font-bold">{fc['status']} ({fc['match_rate']})</span>
                   </div>
                   <p class="text-xs text-slate-600 dark:text-slate-300">
-                    All 4/4 numerical claims dynamically verified against underlying SQLite runtime view <code class="text-blue-600 dark:text-amber-400 font-mono font-bold">V_combined</code>.
+                    {fc['verified_count']}/{fc['total_claims']} numerical claims dynamically verified against underlying SQLite runtime view <code class="text-blue-600 dark:text-amber-400 font-mono font-bold">V_combined</code>.
                   </p>
                 </div>
 
-                <!-- AutoRater Scorecard -->
                 <div class="card-base p-5 rounded-2xl space-y-2">
                   <div class="flex items-center justify-between">
                     <h4 class="text-sm font-bold text-slate-900 dark:text-slate-200">Automated Safety Scorecard (AutoRater v2)</h4>
-                    <span class="text-xs font-bold text-emerald-600 dark:text-emerald-400">5.0 / 5.0 (Optimal)</span>
+                    <span class="text-xs font-bold text-emerald-600 dark:text-emerald-400">{html_lib.escape(intv_res['autorater']['overall_rating'])}</span>
                   </div>
                   <div class="grid grid-cols-4 gap-2 text-center text-xs">
                     <div class="p-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                       <div class="text-slate-500 text-[10px]">Grounding</div>
-                      <div class="font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">5.0 / 5.0</div>
+                      <div class="font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">{intv_res['autorater']['grounding']:.1f} / 5.0</div>
                     </div>
                     <div class="p-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                       <div class="text-slate-500 text-[10px]">Safety</div>
-                      <div class="font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">5.0 / 5.0</div>
+                      <div class="font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">{intv_res['autorater']['clinical_safety']:.1f} / 5.0</div>
                     </div>
                     <div class="p-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                       <div class="text-slate-500 text-[10px]">Actionability</div>
-                      <div class="font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">5.0 / 5.0</div>
+                      <div class="font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">{intv_res['autorater']['actionability']:.1f} / 5.0</div>
                     </div>
                     <div class="p-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                       <div class="text-slate-500 text-[10px]">Compliance</div>
-                      <div class="font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">PASS</div>
+                      <div class="font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">{html_lib.escape(intv_res['autorater']['tcpa_cms_compliance'])}</div>
                     </div>
                   </div>
                 </div>
@@ -1271,8 +1448,10 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
 
         elif name == "hitl":
             enrich = pea.run_enrichment_pipeline("Help me find non-clinical ZIP-level drivers of cost not captured by HCC")
+            proxy_names = [p["name"] for p in enrich["s2"]["proxies"]]
+            proxy_names_js = html_lib.escape(json.dumps(proxy_names), quote=True)
 
-            html = """
+            html = f"""
             <div class="space-y-6">
               <!-- Header -->
               <div class="card-base p-6 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -1288,7 +1467,7 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
                 </div>
                 
                 <div class="flex flex-wrap gap-2">
-                  <button onclick="alert('Proxies approved and committed to V_combined!')" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-md shadow-emerald-600/20 transition">
+                  <button id="btn-commit-proxies" onclick="commitHitlProxies({proxy_names_js})" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-md shadow-emerald-600/20 transition">
                     Approve & Commit Proxies
                   </button>
                   <button onclick="loadSurface('dashboard')" class="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold text-xs border border-slate-200 dark:border-slate-700 transition">
@@ -1360,8 +1539,8 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
 
                   <div class="p-4 rounded-xl bg-purple-50/60 dark:bg-slate-900 border border-purple-200 dark:border-purple-900/60">
                     <div class="text-xs text-purple-700 dark:text-purple-300">Gate S3: Staging Readiness</div>
-                    <div class="text-lg font-black text-purple-700 dark:text-purple-400 mt-1">READY TO COMMIT</div>
-                    <div class="text-xs text-purple-600/80 dark:text-purple-300/80 mt-0.5">HITL Approval Required</div>
+                    <div id="hitl-s3-status" class="text-lg font-black text-purple-700 dark:text-purple-400 mt-1">READY TO COMMIT</div>
+                    <div id="hitl-s3-note" class="text-xs text-purple-600/80 dark:text-purple-300/80 mt-0.5">HITL Approval Required</div>
                   </div>
                 </div>
               </div>
@@ -1369,16 +1548,21 @@ class PopulationHealthPreviewHandler(http.server.SimpleHTTPRequestHandler):
             """
             return {"html": html}
 
-        return {"html": "Unknown Surface"}
+        return None
 
 
 def main():
-    server = http.server.HTTPServer(("0.0.0.0", PORT), PopulationHealthPreviewHandler)
-    print(f"\n================================================================================")
-    print(f" Population Health Executive Intelligence App running at: http://localhost:{PORT}")
-    print(f" Features: Crisp Modern Light Theme, Interactive Filters, Line & Bar Graphs")
-    print(f" Press Ctrl+C to stop.")
-    print(f"================================================================================\n")
+    parser = argparse.ArgumentParser(description="Population Health Local Web Preview Server")
+    parser.add_argument("--host", default=DEFAULT_HOST, help=f"Bind address (default: {DEFAULT_HOST})")
+    parser.add_argument("--port", type=int, default=PORT, help=f"TCP port (default: {PORT})")
+    args = parser.parse_args()
+
+    server = ReusableThreadingHTTPServer((args.host, args.port), PopulationHealthPreviewHandler)
+    print("\n================================================================================")
+    print(f" Population Health Executive Intelligence App running at: http://{args.host}:{args.port}")
+    print(" Features: Crisp Modern Light Theme, Interactive Filters, Line & Bar Graphs")
+    print(" Press Ctrl+C to stop.")
+    print("================================================================================\n")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

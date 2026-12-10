@@ -18,7 +18,6 @@ np.random.seed(SEED)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
-os.makedirs(DATA_DIR, exist_ok=True)
 
 STATE_CONFIG = {
     "FL": {
@@ -473,23 +472,24 @@ def generate_baseline_stats(members, geo_pdi_list):
 
 def main():
     print("Generating calibrated Population Health synthetic datasets...")
+    os.makedirs(DATA_DIR, exist_ok=True)
     geo_pdi_list, proxies_list = generate_geo_pdi_data()
     members_list = generate_members_data(geo_pdi_list, num_members=5000)
     baseline_stats = generate_baseline_stats(members_list, geo_pdi_list)
 
-    with open(os.path.join(DATA_DIR, "synthetic_geo_pdi.json"), "w") as f:
+    with open(os.path.join(DATA_DIR, "synthetic_geo_pdi.json"), "w", encoding="utf-8") as f:
         json.dump(geo_pdi_list, f, indent=2)
     print(f" Saved {len(geo_pdi_list)} geo PDI records to data/synthetic_geo_pdi.json")
 
-    with open(os.path.join(DATA_DIR, "synthetic_proxies.json"), "w") as f:
+    with open(os.path.join(DATA_DIR, "synthetic_proxies.json"), "w", encoding="utf-8") as f:
         json.dump(proxies_list, f, indent=2)
     print(f" Saved {len(proxies_list)} proxy records to data/synthetic_proxies.json")
 
-    with open(os.path.join(DATA_DIR, "synthetic_members.json"), "w") as f:
+    with open(os.path.join(DATA_DIR, "synthetic_members.json"), "w", encoding="utf-8") as f:
         json.dump(members_list, f, indent=2)
     print(f" Saved {len(members_list)} patient member records to data/synthetic_members.json")
 
-    with open(os.path.join(DATA_DIR, "synthetic_baseline_stats.json"), "w") as f:
+    with open(os.path.join(DATA_DIR, "synthetic_baseline_stats.json"), "w", encoding="utf-8") as f:
         json.dump(baseline_stats, f, indent=2)
     print(f" Saved {len(baseline_stats)} baseline stats to data/synthetic_baseline_stats.json")
 

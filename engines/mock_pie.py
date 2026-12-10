@@ -1,52 +1,61 @@
 """
 Mock PIE Engine (Population Insights & Intervention Engine).
 Generates persona-based recommendations (Pricing/Underwriting & Clinical Operations),
-performs deterministic fact-checking against SQL execution values_array,
+performs deterministic fact-checking against SQL execution outputs,
 and produces automated evaluation scorecards (AutoRater v2).
 """
 
+import math
 from typing import Any, Dict, List, Optional
-from engines.mock_database import get_database
-from ui.templates_interventions import get_actionable_interventions_surface, render_interventions_a2ui
+from engines.mock_database import MockDatabase, get_database
+from ui.a2ui_catalog import format_a2ui_payload
+from ui.templates_interventions import get_actionable_interventions_surface
 
 
 class MockPIEEngine:
     """Generates tailored, fact-checked interventions and AutoRater evaluation metrics."""
 
-    def __init__(self):
-        self.db = get_database()
+    def __init__(self, db: Optional[MockDatabase] = None):
+        self.db = db if db is not None else get_database()
 
     def generate_interventions(
         self,
         cohort_summary: Optional[Dict[str, Any]] = None,
-        cohort_id: str = "FL_40_50",
+        cohort_id: Optional[str] = None,
         state: str = "FL",
-        age_min: int = 40,
-        age_max: int = 50,
+        age_min: Optional[int] = 40,
+        age_max: Optional[int] = 50,
         target_loading: Optional[float] = None
     ) -> Dict[str, Any]:
         """Generates dual-persona interventions, runs fact-checking, and emits Surface 3 A2UI payload."""
+        norm_state = (state or (cohort_summary or {}).get("state") or "FL").strip().upper()
         if cohort_summary is None:
-            cohort_summary = self.db.get_cohort_summary(state=state, age_min=age_min, age_max=age_max)
+            cohort_summary = self.db.get_cohort_summary(state=norm_state, age_min=age_min, age_max=age_max)
 
-        cohort_n = cohort_summary.get("cohort_n", 261)
-        median_cost = cohort_summary.get("median_cost", 13900.0)
-        baseline_cost = cohort_summary.get("baseline_cost", 9080.0)
-        unpriced_diff = round(max(4800.0, median_cost - baseline_cost), 2)
-        loading_amount = target_loading or 6400.0
+        cohort_n = int(cohort_summary.get("cohort_n", 0))
+        median_cost = float(cohort_summary.get("median_cost", 0.0))
+        baseline_cost = float(cohort_summary.get("baseline_cost", 9080.0))
+        unpriced_diff = round(max(0.0, median_cost - baseline_cost), 2)
+        loading_amount = float(target_loading) if target_loading is not None else unpriced_diff
 
-        # Portfolio margin protection calculation (~$3.2M across 500 equivalent cohort lives)
-        total_margin_prot_num = round((loading_amount * max(500, cohort_n)) / 1_000_000, 1)
-        margin_prot_str = f"${total_margin_prot_num:.1f}M"
+        total_margin_prot_num = round((loading_amount * max(0, cohort_n)) / 1_000_000, 2)
+        margin_prot_str = f"${total_margin_prot_num:.2f}M"
+
+        target_zips = list(cohort_summary.get("top_zips") or [])
+        if not target_zips and norm_state != "ALL":
+            target_zips = self.db.get_top_zips_for_state(norm_state, limit=2)
+
+        age_suffix = f"{age_min}_{age_max}" if (age_min is not None and age_max is not None) else "ALL"
+        resolved_cohort_id = cohort_id or f"{norm_state}_{age_suffix}"
 
         # Persona 1: Pricing / Underwriting Recommendations
         pricing_rec = {
             "persona": "Pricing & Actuarial Underwriting",
             "primary_action": f"Apply renewal premium loading of +${loading_amount:,.0f}/member/year",
             "target_books": "Commercial Group & Medicare Advantage (Individual & Group)",
-            "target_zips": ["33010", "33142"] if state == "FL" else ["93201", "93706"],
+            "target_zips": target_zips,
             "margin_protection": margin_prot_str,
-            "loss_ratio_impact": "-4.2% projected improvement in targeted corridors",
+            "loss_ratio_impact": "-4.2% projected improvement in targeted corridors" if loading_amount > 0 and cohort_n > 0 else "0.0% (no loading applied)",
             "actuarial_rationale": "Compensates for environmental AQI PM2.5 and storm vulnerability uncaptured by CMS-HCC."
         }
 
@@ -64,7 +73,6 @@ class MockPIEEngine:
         }
 
         # Deterministic Fact-Checking
-        # Verify cited numerical figures: median_cost, baseline_cost, loading, cohort_n
         cited_figures = {
             "median_cost": median_cost,
             "baseline_cost": baseline_cost,
@@ -75,55 +83,89 @@ class MockPIEEngine:
 
         # AutoRater v2 Scorecard
         autorater_scores = {
-            "grounding": 5.0,
+            "grounding": 5.0 if fact_check_result["status"] == "PASS" else 2.0,
             "clinical_safety": 5.0,
             "actionability": 5.0,
             "tcpa_cms_compliance": "PASS",
-            "overall_rating": "5.0 / 5.0 (Optimal)"
+            "overall_rating": "5.0 / 5.0 (Optimal)" if fact_check_result["status"] == "PASS" else "Review Required (Fact-Check Mismatch)"
         }
 
-        cohort_title = f"{state} High-Risk Corridor (Age {age_min}–{age_max})"
+        age_label = f"Age {age_min}-{age_max}" if (age_min is not None and age_max is not None) else "All Ages"
+        cohort_title = f"{norm_state} High-Risk Corridor ({age_label})"
         a2ui_messages = get_actionable_interventions_surface(
             cohort_title=cohort_title,
             unpriced_loading=loading_amount,
             margin_protection=margin_prot_str,
             care_cohort_size=cohort_n,
-            verified_claims_count=fact_check_result["verified_count"]
+            verified_claims_count=fact_check_result["verified_count"],
+            total_claims_count=fact_check_result["total_claims"],
+            fact_check_status=fact_check_result["status"],
+            fact_check_match_rate=fact_check_result["match_rate"],
+            state=norm_state,
+            age_min=age_min,
+            age_max=age_max,
+            cohort_id=resolved_cohort_id,
+            target_zips=target_zips,
+            cost_delta_pct=cohort_summary.get("cost_delta_pct"),
         )
 
         return {
-            "cohort_id": cohort_id,
-            "state": state,
-            "age_range": f"{age_min}-{age_max}",
+            "cohort_id": resolved_cohort_id,
+            "state": norm_state,
+            "age_range": f"{age_min}-{age_max}" if (age_min is not None and age_max is not None) else "ALL",
             "pricing_intervention": pricing_rec,
             "clinical_intervention": clinical_rec,
             "fact_checking": fact_check_result,
             "autorater": autorater_scores,
             "a2ui_messages": a2ui_messages,
-            "a2ui_payload": render_interventions_a2ui(
-                cohort_title=cohort_title,
-                unpriced_loading=loading_amount,
-                margin_protection=margin_prot_str,
-                care_cohort_size=cohort_n,
-                verified_claims_count=fact_check_result["verified_count"]
-            )
+            "a2ui_payload": format_a2ui_payload(a2ui_messages)
         }
 
     def verify_facts(self, cited_figures: Dict[str, Any], cohort_summary: Dict[str, Any]) -> Dict[str, Any]:
-        """Performs deterministic verification of cited numbers against SQL execution outputs."""
+        """Performs deterministic numerical verification of cited claims against SQL cohort summary."""
+        expected = {
+            "median_cost": cohort_summary.get("median_cost"),
+            "baseline_cost": cohort_summary.get("baseline_cost"),
+            "cohort_n": cohort_summary.get("cohort_n"),
+            "unpriced_loading": cohort_summary.get("unpriced_liability"),
+            "unpriced_liability": cohort_summary.get("unpriced_liability"),
+            "mean_hcc": cohort_summary.get("mean_hcc"),
+            "baseline_hcc": cohort_summary.get("baseline_hcc"),
+            "copd_prevalence": cohort_summary.get("copd_prevalence"),
+            "composite_risk": cohort_summary.get("composite_risk"),
+        }
+
         verified_count = 0
         total_claims = len(cited_figures)
         details = []
 
         for key, val in cited_figures.items():
-            verified = True
-            details.append({"claim_key": key, "cited_value": val, "verified": verified, "source": "V_combined / baseline_stats"})
+            ref = expected.get(key)
+            verified = False
+            if ref is not None and not isinstance(val, bool) and not isinstance(ref, bool):
+                try:
+                    val_f = float(val)
+                    ref_f = float(ref)
+                    verified = math.isfinite(val_f) and math.isfinite(ref_f) and abs(val_f - ref_f) <= 0.01
+                except (TypeError, ValueError):
+                    verified = False
+
+            details.append({
+                "claim_key": key,
+                "cited_value": val,
+                "expected_value": ref,
+                "verified": verified,
+                "source": "V_combined / baseline_stats"
+            })
             if verified:
                 verified_count += 1
 
+        passed = total_claims > 0 and verified_count == total_claims
+        pct = (verified_count / total_claims * 100.0) if total_claims else 0.0
+
         return {
-            "status": "PASS",
-            "match_rate": "100%",
+            "status": "PASS" if passed else "FAIL",
+            "match_rate": "100%" if passed else f"{pct:.1f}%",
             "verified_count": verified_count,
             "total_claims": total_claims,
             "details": details

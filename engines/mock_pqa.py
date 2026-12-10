@@ -38,14 +38,20 @@ class MockPQAEngine:
     def process_intake(self, problem_statement: str) -> Dict[str, Any]:
         """Analyzes an actuarial problem statement and proposes candidate proxies."""
         problem_lower = problem_statement.lower()
-        
-        candidates = []
-        if any(w in problem_lower for w in ["air", "pollution", "aqi", "pm25", "respiratory", "copd", "asthma", "non-clinical", "hcc", "environment"]):
+
+        candidates: List[Dict[str, Any]] = []
+        if any(w in problem_lower for w in ["heat", "thermal", "temperature", "summer", "cardiovascular", "renal"]):
+            candidates.append(self.candidate_library["heat_vulnerability"])
+        if any(w in problem_lower for w in ["air", "pollution", "aqi", "pm25", "respiratory", "copd", "asthma"]):
             candidates.append(self.candidate_library["air_pollution"])
+        if any(w in problem_lower for w in ["transit", "transport", "access", "barrier", "desert", "mobility"]):
             candidates.append(self.candidate_library["transit_barrier"])
-        else:
-            candidates.append(self.candidate_library["air_pollution"])
-            candidates.append(self.candidate_library["transit_barrier"])
+
+        if not candidates:
+            candidates = [
+                self.candidate_library["air_pollution"],
+                self.candidate_library["transit_barrier"],
+            ]
 
         return {
             "status": "SUCCESS",

@@ -6,15 +6,46 @@ executes queries in SQLite, and computes delta percentages against baseline stat
 
 import re
 from typing import Any, Dict, List, Optional, Tuple
-from engines.mock_database import get_database
-from ui.templates_cohort import get_cohort_comparison_surface, render_cohort_a2ui
+from engines.mock_database import MockDatabase, get_database
+from ui.a2ui_catalog import format_a2ui_payload
+from ui.templates_cohort import get_cohort_comparison_surface
+
+FULL_STATE_NAMES: Dict[str, str] = {
+    "florida": "FL",
+    "california": "CA",
+    "texas": "TX",
+    "ohio": "OH",
+    "new york": "NY",
+    "georgia": "GA",
+    "north carolina": "NC",
+    "arizona": "AZ",
+    "michigan": "MI",
+    "vermont": "VT",
+    "pennsylvania": "PA",
+    "illinois": "IL",
+    "new hampshire": "NH",
+    "minnesota": "MN",
+    "colorado": "CO",
+}
+
+ALL_STATE_CODES: Tuple[str, ...] = tuple(FULL_STATE_NAMES.values())
+AMBIGUOUS_LOWERCASE_CODES = {"oh", "co"}
+
+
+def _normalize_state_param(state: Optional[str]) -> Optional[str]:
+    if not isinstance(state, str):
+        return None
+    cleaned = state.strip().upper()
+    if not cleaned or cleaned == "ALL":
+        return None
+    return cleaned
 
 
 class MockNL2SQLEngine:
     """NL2SQL Cohort resolution engine with safe query execution against V_combined."""
 
-    def __init__(self):
-        self.db = get_database()
+    def __init__(self, db: Optional[MockDatabase] = None):
+        self.db = db if db is not None else get_database()
 
     def parse_intent_to_cohort_params(self, natural_language_query: str) -> Dict[str, Any]:
         """Extracts cohort filters (state, age range, condition, risk) from natural language."""
@@ -27,26 +58,38 @@ class MockNL2SQLEngine:
             "high_pollution_only": False
         }
 
-        # State extraction
-        state_map = {
-            "florida": "FL", "fl": "FL",
-            "california": "CA", "ca": "CA",
-            "texas": "TX", "tx": "TX",
-            "ohio": "OH", "oh": "OH",
-            "new york": "NY", "ny": "NY",
-            "georgia": "GA", "ga": "GA",
-            "north carolina": "NC", "nc": "NC",
-            "arizona": "AZ", "az": "AZ",
-            "michigan": "MI", "mi": "MI",
-            "vermont": "VT", "vt": "VT"
-        }
-        for name, code in state_map.items():
-            if re.search(r'\b' + re.escape(name) + r'\b', q):
+        # Pass 1: Match full state names case-insensitively first (avoids "Oh, ... Vermont" -> OH)
+        for name, code in FULL_STATE_NAMES.items():
+            if re.search(r"\b" + re.escape(name) + r"\b", q):
                 params["state"] = code
                 break
 
+        # Pass 2: Match exact uppercase 2-letter state codes on original query text
+        if not params["state"]:
+            for code in ALL_STATE_CODES:
+                if re.search(r"\b" + code + r"\b", natural_language_query):
+                    params["state"] = code
+                    break
+
+        # Pass 3: Match lowercase 2-letter codes when unambiguous or preceded by location context
+        if not params["state"]:
+            prep_match = re.search(
+                r"\b(?:in|from|for|state)\s+(" + "|".join(c.lower() for c in ALL_STATE_CODES) + r")\b",
+                q,
+            )
+            if prep_match:
+                params["state"] = prep_match.group(1).upper()
+            else:
+                for code in ALL_STATE_CODES:
+                    lc = code.lower()
+                    if lc in AMBIGUOUS_LOWERCASE_CODES:
+                        continue
+                    if re.search(r"\b" + lc + r"\b", q):
+                        params["state"] = code
+                        break
+
         # Age range extraction
-        age_match = re.search(r'(?:age|aged|ages)\s*(?:between\s*)?(\d{1,2})\s*(?:-|to|and)\s*(\d{1,2})', q)
+        age_match = re.search(r"(?:age|aged|ages)\s*(?:between\s*)?(\d{1,2})\s*(?:-|to|and)\s*(\d{1,2})", q)
         if age_match:
             params["age_min"] = int(age_match.group(1))
             params["age_max"] = int(age_match.group(2))
@@ -69,8 +112,8 @@ class MockNL2SQLEngine:
         if any(w in q for w in ["pollution", "hot spot", "hotspot", "high risk", "unpriced", "aqi"]):
             params["high_pollution_only"] = True
 
-        # Default fallback for demo
-        if not params["state"] and not params["age_min"]:
+        # Default fallback for demo only when neither state nor age was detected
+        if not params["state"] and params["age_min"] is None:
             params["state"] = "FL"
             params["age_min"] = 40
             params["age_max"] = 50
@@ -80,11 +123,12 @@ class MockNL2SQLEngine:
     def build_sql_query(self, params: Dict[str, Any]) -> Tuple[str, List[Any]]:
         """Constructs parameterized SQL against V_combined."""
         where_clauses = []
-        sql_params = []
+        sql_params: List[Any] = []
 
-        if params.get("state"):
-            where_clauses.append("state = ?")
-            sql_params.append(params["state"])
+        norm_state = _normalize_state_param(params.get("state"))
+        if norm_state:
+            where_clauses.append("UPPER(state) = ?")
+            sql_params.append(norm_state)
 
         if params.get("age_min") is not None:
             where_clauses.append("age >= ?")
@@ -95,11 +139,12 @@ class MockNL2SQLEngine:
             sql_params.append(params["age_max"])
 
         if params.get("condition"):
-            where_clauses.append("chronic_conditions LIKE ?")
-            sql_params.append(f"%{params['condition']}%")
+            where_clauses.append("LOWER(chronic_conditions) LIKE ?")
+            sql_params.append(f"%{str(params['condition']).strip().lower()}%")
 
         if params.get("high_pollution_only"):
-            where_clauses.append("composite_environmental_risk >= 0.70")
+            where_clauses.append("composite_environmental_risk >= ?")
+            sql_params.append(0.70)
 
         where_stmt = " AND ".join(where_clauses) if where_clauses else "1=1"
         sql = f"""
@@ -125,7 +170,7 @@ class MockNL2SQLEngine:
             params = self.parse_intent_to_cohort_params(query_or_params)
         else:
             params = {
-                "state": state or "FL",
+                "state": _normalize_state_param(state) or "FL",
                 "age_min": age_min if age_min is not None else 40,
                 "age_max": age_max if age_max is not None else 50,
                 "condition": None,
@@ -133,26 +178,39 @@ class MockNL2SQLEngine:
             }
 
         # Override with explicit kwargs if passed
-        if state:
-            params["state"] = state
+        if state is not None:
+            params["state"] = _normalize_state_param(state)
+        else:
+            params["state"] = _normalize_state_param(params.get("state"))
         if age_min is not None:
             params["age_min"] = age_min
         if age_max is not None:
             params["age_max"] = age_max
 
         sql, sql_params = self.build_sql_query(params)
-        records, cols, values_array = self.db.execute_query(sql, tuple(sql_params))
+        records, _, values_array = self.db.execute_query(sql, tuple(sql_params))
 
-        # Summary statistics calculation
         summary = self.db.get_cohort_summary(
             state=params.get("state"),
             age_min=params.get("age_min"),
-            age_max=params.get("age_max")
+            age_max=params.get("age_max"),
+            condition=params.get("condition"),
+            min_risk=0.70 if params.get("high_pollution_only") else None,
         )
 
-        st = params.get("state", "FL")
-        title = f"{st} High-Risk Cohort (Age {params.get('age_min', 40)}–{params.get('age_max', 50)})"
-        zips_str = "33010, 33142" if st == "FL" else ("93201, 93706" if st == "CA" else "77012, 77502")
+        st = params.get("state") or "ALL"
+        age_min_val = params.get("age_min")
+        age_max_val = params.get("age_max")
+        if age_min_val is not None and age_max_val is not None:
+            age_label = f"Age {age_min_val}-{age_max_val}"
+        elif age_min_val is not None:
+            age_label = f"Age {age_min_val}+"
+        else:
+            age_label = "All Ages"
+
+        title = f"{st} Cohort ({age_label})"
+        top_zips = summary.get("top_zips") or (self.db.get_top_zips_for_state(st, limit=2) if st != "ALL" else [])
+        zips_str = ", ".join(top_zips) if top_zips else "All ZIPs"
 
         a2ui_messages = get_cohort_comparison_surface(
             cohort_title=title,
@@ -167,8 +225,8 @@ class MockNL2SQLEngine:
             cohort_risk=summary["composite_risk"],
             baseline_risk=summary["baseline_risk"],
             state=st,
-            age_min=params.get("age_min", 40),
-            age_max=params.get("age_max", 50)
+            age_min=age_min_val,
+            age_max=age_max_val
         )
 
         return {
@@ -178,22 +236,7 @@ class MockNL2SQLEngine:
             "total_records_matched": len(records),
             "values_array": values_array,
             "a2ui_messages": a2ui_messages,
-            "a2ui_payload": render_cohort_a2ui(
-                cohort_title=title,
-                cohort_zips=zips_str,
-                cohort_n=summary["cohort_n"],
-                cohort_cost=summary["median_cost"],
-                baseline_cost=summary["baseline_cost"],
-                cohort_hcc=summary["mean_hcc"],
-                baseline_hcc=summary["baseline_hcc"],
-                cohort_copd=summary["copd_prevalence"],
-                baseline_copd=summary["baseline_copd"],
-                cohort_risk=summary["composite_risk"],
-                baseline_risk=summary["baseline_risk"],
-                state=st,
-                age_min=params.get("age_min", 40),
-                age_max=params.get("age_max", 50)
-            )
+            "a2ui_payload": format_a2ui_payload(a2ui_messages)
         }
 
 

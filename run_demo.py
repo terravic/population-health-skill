@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Interactive CLI Runner for Population Health Skill.
-Simulates end-to-end user journeys for Antigravity, Gemini Enterprise App, and ADK harness testing.
+Simulates end-to-end user journeys for Gemini Enterprise, ADK, and A2UI harness testing.
 """
 
 import argparse
@@ -48,11 +48,11 @@ def run_cuj_1():
     
     print(f"\n[SQL Generated]:\n{cohort_res['generated_sql']}\n")
     print(f"[Cohort Metrics (N={summary['cohort_n']})]:")
-    print(f"  • Median Claims Cost: ${summary['median_cost']:,.2f} (Baseline: ${summary['baseline_cost']:,.2f} | Δ +{summary['cost_delta_pct']}%)")
-    print(f"  • Clinical HCC Risk:  {summary['mean_hcc']:.2f} (Baseline: {summary['baseline_hcc']:.2f} | Δ {summary['hcc_delta_pct']}%)")
-    print(f"  • COPD Prevalence:   {summary['copd_prevalence']*100:.1f}% (Baseline: {summary['baseline_copd']*100:.1f}% | Δ +{summary['copd_delta_pct']}%)")
-    print(f"  • Environmental Risk: {summary['composite_risk']:.2f} (Baseline: {summary['baseline_risk']:.2f} | Δ +{summary['risk_delta_pct']}%)")
-    print(f"  • Unpriced Liability Gap: +${summary['unpriced_liability']:,.2f} / member\n")
+    print(f"  - Median Claims Cost: ${summary['median_cost']:,.2f} (Baseline: ${summary['baseline_cost']:,.2f} | Delta {summary['cost_delta_pct']:+.1f}%)")
+    print(f"  - Clinical HCC Risk:  {summary['mean_hcc']:.2f} (Baseline: {summary['baseline_hcc']:.2f} | Delta {summary['hcc_delta_pct']:+.1f}%)")
+    print(f"  - COPD Prevalence:   {summary['copd_prevalence']*100:.1f}% (Baseline: {summary['baseline_copd']*100:.1f}% | Delta {summary['copd_delta_pct']:+.1f}%)")
+    print(f"  - Environmental Risk: {summary['composite_risk']:.2f} (Ref Benchmark: {summary['baseline_risk']:.2f} | Delta {summary['risk_delta_pct']:+.1f}%)")
+    print(f"  - Unpriced Liability Gap: +${summary['unpriced_liability']:,.2f} / member\n")
     
     print(">>> [Skill Action]: Emitting Surface 2 (Cohort Comparison Card)...")
     print(cohort_res["a2ui_payload"][:800] + "\n... [truncated A2UI payload] ...\n</a2ui-json>\n")
@@ -65,20 +65,20 @@ def run_cuj_1():
     intv_res = pie.generate_interventions(cohort_summary=summary, state="FL", age_min=40, age_max=50)
     
     print("\n[Pricing / Underwriting Recommendation]:")
-    print(f"  • Action: {intv_res['pricing_intervention']['primary_action']}")
-    print(f"  • Target ZIPs: {intv_res['pricing_intervention']['target_zips']}")
-    print(f"  • Margin Protection: {intv_res['pricing_intervention']['margin_protection']}")
+    print(f"  - Action: {intv_res['pricing_intervention']['primary_action']}")
+    print(f"  - Target ZIPs: {intv_res['pricing_intervention']['target_zips']}")
+    print(f"  - Margin Protection: {intv_res['pricing_intervention']['margin_protection']}")
 
     print("\n[Clinical Operations Recommendation]:")
-    print(f"  • Action: {intv_res['clinical_intervention']['primary_action']}")
-    print(f"  • Compliance: {intv_res['clinical_intervention']['tcpa_compliance']}")
+    print(f"  - Action: {intv_res['clinical_intervention']['primary_action']}")
+    print(f"  - Compliance: {intv_res['clinical_intervention']['tcpa_compliance']}")
 
     print("\n[Deterministic Fact-Check Verification]:")
-    print(f"  • Status: {intv_res['fact_checking']['status']} ({intv_res['fact_checking']['match_rate']})")
-    print(f"  • Verified {intv_res['fact_checking']['verified_count']}/{intv_res['fact_checking']['total_claims']} numerical claims against SQLite view V_combined.")
+    print(f"  - Status: {intv_res['fact_checking']['status']} ({intv_res['fact_checking']['match_rate']})")
+    print(f"  - Verified {intv_res['fact_checking']['verified_count']}/{intv_res['fact_checking']['total_claims']} numerical claims against SQLite view V_combined.")
 
     print("\n[AutoRater Scorecard]:")
-    print(f"  • Grounding: {intv_res['autorater']['grounding']}/5.0 | Safety: {intv_res['autorater']['clinical_safety']}/5.0 | Rating: {intv_res['autorater']['overall_rating']}")
+    print(f"  - Grounding: {intv_res['autorater']['grounding']}/5.0 | Safety: {intv_res['autorater']['clinical_safety']}/5.0 | Rating: {intv_res['autorater']['overall_rating']}")
 
     print("\n>>> [Skill Action]: Emitting Surface 3 (Actionable Interventions Card)...")
     print(intv_res["a2ui_payload"][:800] + "\n... [truncated A2UI payload] ...\n</a2ui-json>\n")
@@ -97,14 +97,14 @@ def run_cuj_2():
 
     print("\n[Proxy Quality Assessment (PQA) Results]:")
     for c in enrich_res["intake"]["candidates"]:
-        print(f"  • Candidate: {c['name']} (Target: {c['target_domain']} | Signal Score: {c['initial_relevance_score']})")
+        print(f"  - Candidate: {c['name']} (Target: {c['target_domain']} | Signal Score: {c['initial_relevance_score']})")
 
-    print("\n[Actuarial Statistical Validation (PEA S1–S3 Gates)]:")
-    print(f"  • S1 Semantic Clustering: {enrich_res['s1']['status']} (Silhouette Score: {enrich_res['s1']['silhouette_score']})")
-    print(f"  • S2 Cost Correlation (PDI AQI): r = {enrich_res['s2']['proxies'][0]['correlation_r']:.2f} (p < 0.001)")
-    print(f"  • S2 Cost Correlation (Transit): r = {enrich_res['s2']['proxies'][1]['correlation_r']:.2f} (p < 0.001)")
-    print(f"  • S2 Combined R² Gain: +{enrich_res['s2']['combined_r2_gain_pct']:.1f}%")
-    print(f"  • S3 Staging Status: {enrich_res['s3']['status']}")
+    print("\n[Actuarial Statistical Validation (PEA S1-S3 Gates)]:")
+    print(f"  - S1 Semantic Clustering: {enrich_res['s1']['status']} (Silhouette Score: {enrich_res['s1']['silhouette_score']})")
+    print(f"  - S2 Cost Correlation (PDI AQI): r = {enrich_res['s2']['proxies'][0]['correlation_r']:.2f} (p < 0.001)")
+    print(f"  - S2 Cost Correlation (Transit): r = {enrich_res['s2']['proxies'][1]['correlation_r']:.2f} (p < 0.001)")
+    print(f"  - S2 Combined R^2 Gain: +{enrich_res['s2']['combined_r2_gain_pct']:.1f}%")
+    print(f"  - S3 Staging Status: {enrich_res['s3']['status']}")
 
     print("\n>>> [Skill Action]: Emitting Surface 4 (Actuarial HITL Approval Card)...")
     print(enrich_res["a2ui_payload"][:800] + "\n... [truncated A2UI payload] ...\n</a2ui-json>\n")

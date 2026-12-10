@@ -1,7 +1,7 @@
 # Population Health Skill
 
 > Interactive Population Health Intelligence with USA Geographic Environmental Risk Heat Map.
-> Designed for Gemini Enterprise, Antigravity, and Agent-to-User Interface (A2UI v0.8) Harnesses.
+> Designed for Gemini Enterprise, ADK Agents, and Agent-to-User Interface (A2UI v0.8) Harnesses.
 
 ---
 
@@ -14,7 +14,7 @@
 ## Core Capabilities
 
 - **Geographic Environmental Risk Mapping**: High-resolution continuous risk gradient visualization across state and ZIP boundaries incorporating EPA PM2.5 AQI, pollen index, and climate vulnerability.
-- **Zero Cloud Footprint**: Fully self-contained execution via an in-memory SQLite database view (`V_combined`), synthetic patient datasets (5,000 records), and local rendering assets without external cloud or API dependencies.
+- **Zero Cloud Backend Footprint**: Local execution via an in-memory SQLite database view (`V_combined`), synthetic patient datasets (5,000 records), and local GeoJSON/PNG rendering assets without cloud credentials or external API calls. *(Note: the interactive browser previews in `serve_web_preview.py` and `ui/population_health_canvas.html` load Tailwind CSS and Chart.js from public CDNs.)*
 - **Actuarial Paradox Detection**: Identification of cohorts exhibiting significant claims cost spikes despite low baseline CMS-HCC clinical risk scores.
 - **Multi-Persona Actionable Interventions**: Automated generation of underwriting renewal loading recommendations and proactive care management outreach protocols.
 - **Deterministic Fact-Checking & Safety Verification**: 100% numerical claim verification against underlying SQLite runtime data alongside AutoRater safety scoring (5.0 / 5.0).
@@ -42,7 +42,7 @@
 ```
 population-health-skill/
 ├── SKILL.md                          # Main Skill instructions, system prompts & routing
-├── plugin.json                       # Plugin descriptor bundle for Gemini Enterprise / Jetski
+├── plugin.json                       # Plugin descriptor bundle for Gemini Enterprise / A2UI Harnesses
 ├── LICENSE                           # Apache License, Version 2.0
 ├── README.md                         # Project documentation
 ├── requirements.txt                  # Python dependencies
@@ -89,7 +89,7 @@ population-health-skill/
 
 ## Using the Skill in AI Agent Harnesses (Non-Technical Guide)
 
-When installed in an AI workspace (such as Gemini Enterprise, Spark, Antigravity, or an ADK conversational assistant), this skill enables natural language exploration of population health data. You do not need to write SQL queries, write code, or manipulate data tables manually.
+When installed in an AI workspace (such as Gemini Enterprise, an ADK conversational assistant, or any A2UI-compatible harness), this skill enables natural language exploration of population health data. You do not need to write SQL queries, write code, or manipulate data tables manually.
 
 ### How It Works
 1. **Ask in Plain English**: Type your business question into the chat box.
@@ -137,7 +137,7 @@ Agent: [Identifies the Actuarial Paradox: $12,465 median cost (+37.3%) despite 0
 
 Step 3: Actionable Interventions
 User:  "Generate interventions for this cohort."
-Agent: [Provides Actuarial Premium Loading memo (+$6,400/member) and Clinical Telehealth outreach protocol with 100% verified fact-checking]
+Agent: [Provides Actuarial Premium Loading memo (+$3,385/member, $1.24M margin protection across 365 members) and Clinical Telehealth outreach protocol with 100% verified fact-checking]
 ```
 
 ---

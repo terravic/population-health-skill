@@ -1,15 +1,54 @@
 """
 Vega-Lite JSON specifications for interactive visualizations:
-1. US State Choropleth Risk Heat Map (TopoJSON geoshapes)
+1. US State Choropleth Risk Heat Map (embedded local GeoJSON boundaries)
 2. Cohort vs Baseline Comparison Grouped Bar Chart
-3. Cost vs HCC Clinical Risk Disparity Scatter / Bubble Chart
+3. Cost vs HCC Clinical Risk Disparity Scatter / Bubble Chart (embedded local data)
 """
 
-from typing import Any, Dict
+import json
+import os
+from typing import Any, Dict, List, Optional
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(BASE_DIR, "data")
 
 
-def get_us_choropleth_vega_spec() -> Dict[str, Any]:
-    """Returns Vega-Lite spec for US State Choropleth Risk Map."""
+def _load_local_us_states_geojson() -> Dict[str, Any]:
+    path = os.path.join(DATA_DIR, "us-states.json")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _risk_tier(risk: float) -> str:
+    if risk >= 0.75:
+        return "High Risk"
+    if risk >= 0.55:
+        return "Medium-High"
+    if risk >= 0.35:
+        return "Moderate"
+    return "Low Risk"
+
+
+def get_us_choropleth_vega_spec(db: Optional[Any] = None) -> Dict[str, Any]:
+    """Returns self-contained Vega-Lite spec for US State Choropleth Risk Map using local GeoJSON."""
+    if db is None:
+        from engines.mock_database import get_database
+        db = get_database()
+
+    rows, _, _ = db.execute_query(
+        """
+        SELECT state, state_fips, ROUND(AVG(composite_environmental_risk), 2) AS risk
+        FROM V_combined
+        WHERE composite_environmental_risk IS NOT NULL
+        GROUP BY state, state_fips;
+        """
+    )
+    risk_values = [
+        {"fips": r["state_fips"], "state": r["state"], "risk": r["risk"], "tier": _risk_tier(r["risk"])}
+        for r in rows
+    ]
+    us_states_geojson = _load_local_us_states_geojson()
+
     return {
         "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
         "width": 750,
@@ -23,32 +62,14 @@ def get_us_choropleth_vega_spec() -> Dict[str, Any]:
         },
         "projection": {"type": "albersUsa"},
         "data": {
-            "url": "https://cdn.jsdelivr.net/npm/us-atlas@3/states-10m.json",
-            "format": {"type": "topojson", "feature": "states"}
+            "values": us_states_geojson,
+            "format": {"type": "json", "property": "features"}
         },
         "transform": [
             {
                 "lookup": "id",
                 "from": {
-                    "data": {
-                        "values": [
-                            {"fips": "12", "state": "FL", "risk": 0.88, "tier": "High Risk"},
-                            {"fips": "06", "state": "CA", "risk": 0.84, "tier": "High Risk"},
-                            {"fips": "48", "state": "TX", "risk": 0.81, "tier": "High Risk"},
-                            {"fips": "39", "state": "OH", "risk": 0.78, "tier": "High Risk"},
-                            {"fips": "13", "state": "GA", "risk": 0.68, "tier": "Medium-High"},
-                            {"fips": "37", "state": "NC", "risk": 0.64, "tier": "Medium-High"},
-                            {"fips": "04", "state": "AZ", "risk": 0.62, "tier": "Medium-High"},
-                            {"fips": "26", "state": "MI", "risk": 0.58, "tier": "Medium-High"},
-                            {"fips": "36", "state": "NY", "risk": 0.48, "tier": "Moderate"},
-                            {"fips": "42", "state": "PA", "risk": 0.45, "tier": "Moderate"},
-                            {"fips": "17", "state": "IL", "risk": 0.41, "tier": "Moderate"},
-                            {"fips": "50", "state": "VT", "risk": 0.18, "tier": "Low Risk"},
-                            {"fips": "33", "state": "NH", "risk": 0.22, "tier": "Low Risk"},
-                            {"fips": "27", "state": "MN", "risk": 0.25, "tier": "Low Risk"},
-                            {"fips": "08", "state": "CO", "risk": 0.28, "tier": "Low Risk"}
-                        ]
-                    },
+                    "data": {"values": risk_values},
                     "key": "fips",
                     "fields": ["state", "risk", "tier"]
                 }
@@ -80,10 +101,11 @@ def get_us_choropleth_vega_spec() -> Dict[str, Any]:
 
 
 def get_cohort_comparison_vega_spec(
-    cohort_cost: float = 13900.0,
+    cohort_cost: float = 12465.14,
     baseline_cost: float = 9080.0,
-    cohort_hcc: float = 0.93,
-    baseline_hcc: float = 1.10
+    cohort_hcc: float = 0.96,
+    baseline_hcc: float = 1.10,
+    cohort_label: str = "FL 40-50 Cohort"
 ) -> Dict[str, Any]:
     """Returns Vega-Lite spec for Cohort vs Baseline Disparity."""
     return {
@@ -92,14 +114,14 @@ def get_cohort_comparison_vega_spec(
         "height": 260,
         "background": "#1e293b",
         "title": {
-            "text": "Florida High-Risk Cohort vs Population Baseline",
+            "text": f"{cohort_label} vs Population Baseline",
             "color": "#f8fafc"
         },
         "data": {
             "values": [
-                {"Metric": "Median Claims Cost ($)", "Group": "FL Hotspot Cohort", "Value": cohort_cost},
+                {"Metric": "Median Claims Cost ($)", "Group": cohort_label, "Value": cohort_cost},
                 {"Metric": "Median Claims Cost ($)", "Group": "Population Baseline", "Value": baseline_cost},
-                {"Metric": "Clinical HCC Score (x10k)", "Group": "FL Hotspot Cohort", "Value": cohort_hcc * 10000},
+                {"Metric": "Clinical HCC Score (x10k)", "Group": cohort_label, "Value": cohort_hcc * 10000},
                 {"Metric": "Clinical HCC Score (x10k)", "Group": "Population Baseline", "Value": baseline_hcc * 10000}
             ]
         },
@@ -123,8 +145,22 @@ def get_cohort_comparison_vega_spec(
     }
 
 
-def get_cost_vs_hcc_scatter_spec() -> Dict[str, Any]:
-    """Returns Vega-Lite spec for Claims Cost vs HCC Risk Score scatter chart."""
+def get_cost_vs_hcc_scatter_spec(db: Optional[Any] = None, sample_size: int = 500) -> Dict[str, Any]:
+    """Returns self-contained Vega-Lite spec for Claims Cost vs HCC Risk Score scatter chart."""
+    if db is None:
+        from engines.mock_database import get_database
+        db = get_database()
+
+    rows, _, _ = db.execute_query(
+        """
+        SELECT member_id, state, zip, hcc_score, total_cost
+        FROM V_combined
+        ORDER BY member_id
+        LIMIT ?;
+        """,
+        (max(1, int(sample_size)),),
+    )
+
     return {
         "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
         "width": 450,
@@ -135,11 +171,8 @@ def get_cost_vs_hcc_scatter_spec() -> Dict[str, Any]:
             "color": "#f8fafc"
         },
         "data": {
-            "url": "data/synthetic_members.json"
+            "values": rows
         },
-        "transform": [
-            {"sample": 500}
-        ],
         "mark": {"type": "circle", "opacity": 0.75, "size": 60},
         "encoding": {
             "x": {

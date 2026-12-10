@@ -1,9 +1,9 @@
 """
 Surface 3: Actionable Interventions Card.
 Uses an A2UI data-bound list and structured cards to render persona-specific interventions:
-1. Pricing / Underwriting: Renewal loading of +$6,400/member, projected $3.2M margin protection.
+1. Pricing / Underwriting: Renewal loading calibrated to cohort unpriced liability and margin protection.
 2. Clinical Operations: Proactive respiratory care management & nebulizer adherence (TCPA/CMS compliant).
-3. Fact-Checking Verification: Deterministic values_array check passed (100% verified against V_combined).
+3. Fact-Checking Verification: Deterministic cross-verification against SQLite runtime view V_combined.
 4. AutoRater Scorecard: 5/5 Grounding, 5/5 Safety, 5/5 Actionability.
 """
 
@@ -24,15 +24,54 @@ from ui.a2ui_catalog import (
 
 
 def get_actionable_interventions_surface(
-    cohort_title: str = "Florida High-Risk Corridor (Age 40–50)",
-    unpriced_loading: float = 6400.0,
-    margin_protection: str = "$3.2M",
-    care_cohort_size: int = 261,
-    verified_claims_count: int = 4
+    cohort_title: str = "Florida High-Risk Corridor (Age 40-50)",
+    unpriced_loading: float = 3385.14,
+    margin_protection: str = "$1.24M",
+    care_cohort_size: int = 365,
+    verified_claims_count: int = 4,
+    total_claims_count: Optional[int] = None,
+    fact_check_status: str = "PASS",
+    fact_check_match_rate: str = "100%",
+    state: str = "FL",
+    age_min: Optional[int] = 40,
+    age_max: Optional[int] = 50,
+    cohort_id: Optional[str] = None,
+    target_zips: Optional[List[str]] = None,
+    cost_delta_pct: Optional[float] = 37.3
 ) -> List[Dict[str, Any]]:
     """Builds A2UI v0.8 message array for Surface 3 (Actionable Interventions Card)."""
     surface_id = "actionable-interventions"
     root_id = "interventions_root"
+
+    norm_state = (state or "FL").strip().upper()
+    age_suffix = f"{age_min}_{age_max}" if (age_min is not None and age_max is not None) else "ALL"
+    resolved_cohort_id = cohort_id or f"{norm_state}_{age_suffix}"
+    zips_label = ", ".join(target_zips) if target_zips else f"target {norm_state} ZIPs"
+    total_claims = total_claims_count if total_claims_count is not None else verified_claims_count
+
+    if cost_delta_pct is not None and cost_delta_pct > 0:
+        rationale_text = (
+            f"Actuarial Rationale: Closes the +{cost_delta_pct:.1f}% claims gap uncaptured by baseline "
+            "CMS-HCC demographic risk adjusters."
+        )
+    elif cost_delta_pct is not None:
+        rationale_text = (
+            f"Actuarial Rationale: Cohort median cost is {cost_delta_pct:+.1f}% vs. national baseline; "
+            "monitor non-clinical exposure trends for renewal calibration."
+        )
+    else:
+        rationale_text = (
+            "Actuarial Rationale: Calibrates renewal loading to observed environmental cost disparity "
+            "uncaptured by CMS-HCC risk adjusters."
+        )
+
+    fc_icon_name = "check" if fact_check_status == "PASS" else "warning"
+    fc_label = "PASSED" if fact_check_status == "PASS" else "FAILED"
+    back_context: Dict[str, Any] = {"state": norm_state}
+    if age_min is not None:
+        back_context["age_min"] = age_min
+    if age_max is not None:
+        back_context["age_max"] = age_max
 
     components = [
         # Root Column Layout
@@ -75,7 +114,7 @@ def get_actionable_interventions_surface(
         make_text("pricing_title", "Persona: Actuarial Pricing & Underwriting", usage_hint="h3"),
         make_text(
             "pricing_rec_text",
-            f"Recommendation: Apply an environmental renewal premium loading of +${unpriced_loading:,.0f}/member/year on commercial and Medicare Advantage books in target ZIPs (33010, 33142).",
+            f"Recommendation: Apply an environmental renewal premium loading of +${unpriced_loading:,.0f}/member/year on commercial and Medicare Advantage books in target ZIPs ({zips_label}).",
             usage_hint="body"
         ),
         make_row("pricing_metrics_row", ["p_metric_1", "p_metric_2"], distribution="spaceEvenly"),
@@ -85,11 +124,7 @@ def get_actionable_interventions_surface(
         make_column("p_metric_2", ["p_m2_lbl", "p_m2_val"]),
         make_text("p_m2_lbl", "Portfolio Margin Protection", usage_hint="caption"),
         make_text("p_m2_val", margin_protection, usage_hint="h3"),
-        make_text(
-            "pricing_action_note",
-            "Actuarial Rationale: Closes the 53.1% claims gap uncaptured by baseline CMS-HCC demographic risk adjusters.",
-            usage_hint="caption"
-        ),
+        make_text("pricing_action_note", rationale_text, usage_hint="caption"),
 
         # Persona 2: Clinical Operations Card
         make_card("clinical_intv_card", "clinical_col", elevation=2),
@@ -131,11 +166,11 @@ def get_actionable_interventions_surface(
         make_card("factcheck_badge_card", "fc_col", elevation=1),
         make_column("fc_col", ["fc_hdr_row", "fc_status_text"]),
         make_row("fc_hdr_row", ["fc_icon", "fc_title"], distribution="start"),
-        make_icon("fc_icon", "check"),
+        make_icon("fc_icon", fc_icon_name),
         make_text("fc_title", "Deterministic Fact-Check Verification", usage_hint="h3"),
         make_text(
             "fc_status_text",
-            f"PASSED (100%): All {verified_claims_count}/{verified_claims_count} numerical claims dynamically cross-verified against SQL runtime view V_combined values_array.",
+            f"{fc_label} ({fact_check_match_rate}): {verified_claims_count}/{total_claims} numerical claims cross-verified against SQL runtime view V_combined.",
             usage_hint="callout"
         ),
 
@@ -164,7 +199,7 @@ def get_actionable_interventions_surface(
             "btn_dispatch",
             "btn_disp_txt",
             action_name="dispatch_clinical_campaign",
-            action_context={"cohort_id": "FL_40_50", "campaign_type": "smart_nebulizer"},
+            action_context={"cohort_id": resolved_cohort_id, "campaign_type": "smart_nebulizer"},
             primary=True
         ),
         make_text("btn_disp_txt", "Dispatch Clinical Campaign", usage_hint="body"),
@@ -172,7 +207,7 @@ def get_actionable_interventions_surface(
             "btn_export_memo",
             "btn_memo_txt",
             action_name="export_pricing_memo",
-            action_context={"cohort_id": "FL_40_50", "loading": unpriced_loading},
+            action_context={"cohort_id": resolved_cohort_id, "loading": unpriced_loading},
             primary=False
         ),
         make_text("btn_memo_txt", "Export Pricing Memo", usage_hint="body"),
@@ -180,7 +215,7 @@ def get_actionable_interventions_surface(
             "btn_back_cohort",
             "btn_back_c_txt",
             action_name="get_cohort_stats",
-            action_context={"state": "FL", "age_min": 40, "age_max": 50},
+            action_context=back_context,
             primary=False
         ),
         make_text("btn_back_c_txt", "Back to Cohort", usage_hint="body")
