@@ -5,18 +5,25 @@ Vega-Lite JSON specifications for interactive visualizations:
 3. Cost vs HCC Clinical Risk Disparity Scatter / Bubble Chart (embedded local data)
 """
 
+import copy
+import functools
 import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 
 
-def _load_local_us_states_geojson() -> Dict[str, Any]:
+@functools.lru_cache(maxsize=1)
+def _read_us_states_geojson() -> Dict[str, Any]:
     path = os.path.join(DATA_DIR, "us-states.json")
     with open(path, encoding="utf-8") as f:
         return json.load(f)
+
+
+def _load_local_us_states_geojson() -> Dict[str, Any]:
+    return copy.deepcopy(_read_us_states_geojson())
 
 
 def _risk_tier(risk: float) -> str:
@@ -154,7 +161,7 @@ def get_cost_vs_hcc_scatter_spec(db: Optional[Any] = None, sample_size: int = 50
     rows, _, _ = db.execute_query(
         """
         SELECT member_id, state, zip, hcc_score, total_cost
-        FROM V_combined
+        FROM members
         ORDER BY member_id
         LIMIT ?;
         """,

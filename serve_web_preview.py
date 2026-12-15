@@ -19,7 +19,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from engines.mock_database import get_database
+from engines.mock_database import get_database, normalize_state
 from engines.mock_nl2sql import get_nl2sql_engine
 from engines.mock_pie import get_pie_engine
 from engines.mock_pea import get_pea_engine
@@ -27,6 +27,11 @@ from engines.mock_pea import get_pea_engine
 PORT = 8088
 DEFAULT_HOST = "127.0.0.1"
 MAX_POST_BYTES = 65536
+ASSETS_ROOT = os.path.realpath(os.path.join(BASE_DIR, "assets"))
+
+
+def _delta_prefix(delta_pct: float) -> str:
+    return "▲ +" if delta_pct >= 0 else "▼ "
 
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en" class="light">
@@ -174,19 +179,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       
       <!-- Right Header Actions: Navigation & Theme Toggle -->
       <div class="flex flex-wrap items-center gap-2" id="nav-tabs">
-        <button onclick="loadSurface('dashboard', this)" class="nav-btn active px-3.5 py-2 text-xs font-semibold rounded-lg">
+        <button data-surface="dashboard" onclick="loadSurface('dashboard', this)" class="nav-btn active px-3.5 py-2 text-xs font-semibold rounded-lg">
           Executive Overview
         </button>
-        <button onclick="loadSurface('analytics', this)" class="nav-btn px-3.5 py-2 text-xs font-semibold rounded-lg">
+        <button data-surface="analytics" onclick="loadSurface('analytics', this)" class="nav-btn px-3.5 py-2 text-xs font-semibold rounded-lg">
           Interactive Analytics & Charts
         </button>
-        <button onclick="loadSurface('cohort_fl', this)" class="nav-btn px-3.5 py-2 text-xs font-semibold rounded-lg">
+        <button data-surface="cohort" onclick="loadSurface('cohort_fl', this)" class="nav-btn px-3.5 py-2 text-xs font-semibold rounded-lg">
           Cohort Deep-Dive
         </button>
-        <button onclick="loadSurface('interventions', this)" class="nav-btn px-3.5 py-2 text-xs font-semibold rounded-lg">
+        <button data-surface="interventions" onclick="loadSurface('interventions', this)" class="nav-btn px-3.5 py-2 text-xs font-semibold rounded-lg">
           Actionable Interventions
         </button>
-        <button onclick="loadSurface('hitl', this)" class="nav-btn px-3.5 py-2 text-xs font-semibold rounded-lg">
+        <button data-surface="hitl" onclick="loadSurface('hitl', this)" class="nav-btn px-3.5 py-2 text-xs font-semibold rounded-lg">
           Actuarial Staging
         </button>
 
@@ -248,18 +253,26 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       applyTheme(currentTheme === 'light' ? 'dark' : 'light');
     }
 
+    function setText(id, value) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = value;
+    }
+
+    function costBarColor(cost) {
+      if (cost > 10000) return '#ef4444';
+      if (cost > 9080) return '#f97316';
+      return '#3b82f6';
+    }
+
     async function loadSurface(name, btnElement, stateParam) {
+      const btns = document.querySelectorAll('.nav-btn');
+      btns.forEach(b => b.classList.remove('active'));
       if (btnElement) {
-        document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
         btnElement.classList.add('active');
       } else {
-        const btns = document.querySelectorAll('.nav-btn');
-        btns.forEach(b => b.classList.remove('active'));
-        if (name === 'dashboard' && btns[0]) btns[0].classList.add('active');
-        if (name === 'analytics' && btns[1]) btns[1].classList.add('active');
-        if ((name === 'cohort_fl' || name === 'cohort_ca') && btns[2]) btns[2].classList.add('active');
-        if (name === 'interventions' && btns[3]) btns[3].classList.add('active');
-        if (name === 'hitl' && btns[4]) btns[4].classList.add('active');
+        const navKey = (name === 'cohort_fl' || name === 'cohort_ca') ? 'cohort' : name;
+        const targetBtn = document.querySelector(`.nav-btn[data-surface="${navKey}"]`);
+        if (targetBtn) targetBtn.classList.add('active');
       }
 
       Object.keys(chartInstances).forEach(k => {
@@ -279,8 +292,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         initDashboardCharts();
       } else if (name === 'analytics') {
         initAnalyticsCharts();
-      } else if (name === 'cohort_fl' || name === 'cohort_ca') {
-        initCohortCharts(name === 'cohort_fl' ? 'FL' : 'CA');
       }
     }
 
@@ -328,39 +339,37 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
     }
 
-    async function applyDynamicFilter() {
+    async function applyDynamicFilter(skipTrendFetch = false) {
       const state = document.getElementById('filter-state') ? document.getElementById('filter-state').value : 'FL';
       const ageRange = document.getElementById('filter-age') ? document.getElementById('filter-age').value : '40-50';
       const condition = document.getElementById('filter-condition') ? document.getElementById('filter-condition').value : '';
       const riskTier = document.getElementById('filter-risk') ? document.getElementById('filter-risk').value : '';
 
-      let ageMin = 18, ageMax = 85;
-      if (ageRange === '18-39') { ageMin = 18; ageMax = 39; }
-      else if (ageRange === '40-50') { ageMin = 40; ageMax = 50; }
-      else if (ageRange === '51-64') { ageMin = 51; ageMax = 64; }
-      else if (ageRange === '65+') { ageMin = 65; ageMax = 99; }
+      const ageRanges = { '18-39': [18, 39], '40-50': [40, 50], '51-64': [51, 64], '65+': [65, 99] };
+      const [ageMin, ageMax] = ageRanges[ageRange] || [18, 85];
 
-      const url = `/api/filter_cohort?state=${state}&age_min=${ageMin}&age_max=${ageMax}&condition=${condition}&risk_tier=${riskTier}`;
+      const url = `/api/filter_cohort?state=${encodeURIComponent(state)}&age_min=${ageMin}&age_max=${ageMax}&condition=${encodeURIComponent(condition)}&risk_tier=${encodeURIComponent(riskTier)}`;
       const res = await fetch(url);
       const data = await res.json();
       const s = data.summary;
 
-      if (document.getElementById('kpi-cohort-n')) document.getElementById('kpi-cohort-n').textContent = s.cohort_n.toLocaleString() + ' Mbrs';
-      if (document.getElementById('kpi-median-cost')) document.getElementById('kpi-median-cost').textContent = '$' + Math.round(s.median_cost).toLocaleString();
-      if (document.getElementById('kpi-mean-hcc')) document.getElementById('kpi-mean-hcc').textContent = s.mean_hcc.toFixed(2);
-      if (document.getElementById('kpi-copd-prev')) document.getElementById('kpi-copd-prev').textContent = (s.copd_prevalence * 100).toFixed(1) + '%';
-      if (document.getElementById('kpi-env-risk')) document.getElementById('kpi-env-risk').textContent = s.composite_risk.toFixed(2);
-      if (document.getElementById('kpi-liab-gap')) document.getElementById('kpi-liab-gap').textContent = '+$' + Math.round(s.unpriced_liability).toLocaleString();
+      setText('kpi-cohort-n', s.cohort_n.toLocaleString() + ' Mbrs');
+      setText('kpi-median-cost', '$' + Math.round(s.median_cost).toLocaleString());
+      setText('kpi-mean-hcc', s.mean_hcc.toFixed(2));
+      setText('kpi-copd-prev', (s.copd_prevalence * 100).toFixed(1) + '%');
+      setText('kpi-env-risk', s.composite_risk.toFixed(2));
+      setText('kpi-liab-gap', '+$' + Math.round(s.unpriced_liability).toLocaleString());
 
-      if (document.getElementById('badge-cost-delta')) {
-        document.getElementById('badge-cost-delta').textContent = `${s.cost_delta_pct >= 0 ? '▲ +' : '▼ '}${s.cost_delta_pct}% vs Baseline`;
-      }
-      if (document.getElementById('badge-hcc-delta')) {
-        document.getElementById('badge-hcc-delta').textContent = `${s.hcc_delta_pct >= 0 ? '▲ +' : '▼ '}${s.hcc_delta_pct}% ${s.hcc_delta_pct < 0 ? '(Paradox)' : ''}`;
-      }
+      const costPrefix = s.cost_delta_pct >= 0 ? '▲ +' : '▼ ';
+      setText('badge-cost-delta', `${costPrefix}${s.cost_delta_pct}% vs Baseline`);
+      const hccPrefix = s.hcc_delta_pct >= 0 ? '▲ +' : '▼ ';
+      const paradoxNote = s.hcc_delta_pct < 0 ? ' (Paradox)' : '';
+      setText('badge-hcc-delta', `${hccPrefix}${s.hcc_delta_pct}%${paradoxNote}`);
 
       updateCohortComparisonChart(s);
-      updateLongitudinalTrendChart(state);
+      if (!skipTrendFetch) {
+        updateLongitudinalTrendChart(state);
+      }
     }
 
     function quickFilter(state, ageRange, condition) {
@@ -375,37 +384,33 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       return {
         textColor: isDark ? '#cbd5e1' : '#475569',
         gridColor: isDark ? '#1e293b' : '#f1f5f9',
-        borderColor: isDark ? '#334155' : '#e2e8f0',
-        tooltipBg: isDark ? '#0f172a' : '#ffffff',
-        tooltipText: isDark ? '#f8fafc' : '#0f172a',
       };
     }
 
     function refreshActiveCharts() {
       const c = getChartThemeColors();
       Object.values(chartInstances).forEach(chart => {
-        if (chart && chart.options) {
-          if (chart.options.scales) {
-            Object.values(chart.options.scales).forEach(scale => {
-              if (scale.ticks) scale.ticks.color = c.textColor;
-              if (scale.grid) scale.grid.color = c.gridColor;
-            });
-          }
-          if (chart.options.plugins && chart.options.plugins.legend) {
-            chart.options.plugins.legend.labels.color = c.textColor;
-          }
-          chart.update();
+        if (!chart || !chart.options) return;
+        if (chart.options.scales) {
+          Object.values(chart.options.scales).forEach(scale => {
+            if (scale.ticks) scale.ticks.color = c.textColor;
+            if (scale.grid) scale.grid.color = c.gridColor;
+          });
         }
+        if (chart.options.plugins && chart.options.plugins.legend) {
+          chart.options.plugins.legend.labels.color = c.textColor;
+        }
+        chart.update();
       });
     }
 
     async function initDashboardCharts() {
+      const ctx = document.getElementById('stateCostChart');
+      if (!ctx) return;
+
       const res = await fetch('/api/chart_data?type=state_comparison');
       const data = await res.json();
       const tc = getChartThemeColors();
-
-      const ctx = document.getElementById('stateCostChart');
-      if (!ctx) return;
 
       chartInstances['stateCostChart'] = new Chart(ctx, {
         type: 'bar',
@@ -415,7 +420,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             {
               label: 'Median Incurred Cost ($)',
               data: data.costs,
-              backgroundColor: data.costs.map(c => c > 10000 ? '#ef4444' : (c > 9080 ? '#f97316' : '#3b82f6')),
+              backgroundColor: data.costs.map(costBarColor),
               borderRadius: 6,
               borderWidth: 0
             },
@@ -454,11 +459,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     async function initAnalyticsCharts() {
-      await initDashboardCharts();
-
-      const resTrend = await fetch('/api/chart_data?type=longitudinal_trend&state=FL');
-      const trendData = await resTrend.json();
       const tc = getChartThemeColors();
+      const [trendData, ageData] = await Promise.all([
+        fetch('/api/chart_data?type=longitudinal_trend&state=FL').then(r => r.json()),
+        fetch('/api/chart_data?type=age_gradient&state=FL').then(r => r.json()),
+      ]);
 
       const ctxTrend = document.getElementById('trendLineChart');
       if (ctxTrend) {
@@ -524,9 +529,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           }
         });
       }
-
-      const resAge = await fetch('/api/chart_data?type=age_gradient&state=FL');
-      const ageData = await resAge.json();
 
       const ctxAge = document.getElementById('ageGradientChart');
       if (ctxAge) {
@@ -607,12 +609,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         });
       }
       if (document.getElementById('filter-state')) {
-        await applyDynamicFilter();
+        await applyDynamicFilter(true);
       }
-    }
-
-    function initCohortCharts(stateCode) {
-      initAnalyticsCharts();
     }
 
     function updateCohortComparisonChart(s) {
@@ -645,28 +643,28 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 
-class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
-    allow_reuse_address = True
+ReusableThreadingHTTPServer = http.server.ThreadingHTTPServer
 
 
 class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
     """HTTP request handler providing API endpoints, chart data, and interactive surfaces."""
 
-    def _send_json(self, status_code: int, payload: dict):
-        body = json.dumps(payload).encode("utf-8")
+    def _send_bytes(self, status_code: int, content_type: str, body: bytes, extra_headers=None):
         self.send_response(status_code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_json(self, status_code: int, payload: dict):
+        body = json.dumps(payload, allow_nan=False).encode("utf-8")
+        self._send_bytes(status_code, "application/json; charset=utf-8", body)
+
     def _send_html(self, status_code: int, content: str):
-        body = content.encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_bytes(status_code, "text/html; charset=utf-8", content.encode("utf-8"))
 
     def do_HEAD(self):
         self.send_response(405)
@@ -674,99 +672,177 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def do_POST(self):
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-
-        if path not in ("/api/commit_proxies", "/api/dispatch_outreach"):
-            self._send_json(404, {"error": "Endpoint not found"})
-            return
-
+    def _parse_json_body(self):
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             self._send_json(400, {"error": "Invalid Content-Length header"})
-            return
+            return None
 
         if content_length < 0 or content_length > MAX_POST_BYTES:
             self._send_json(413, {"error": "Payload too large"})
-            return
+            return None
 
         raw_body = self.rfile.read(content_length) if content_length else b"{}"
         try:
             body = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._send_json(400, {"error": "Request body must be valid JSON"})
-            return
+            return None
 
         if not isinstance(body, dict):
             self._send_json(400, {"error": "JSON body must be an object"})
+            return None
+        return body
+
+    def _handle_commit_proxies(self, body: dict):
+        proxies = body.get("proxies", [])
+        if not isinstance(proxies, list) or not all(isinstance(p, str) for p in proxies):
+            self._send_json(400, {"error": "proxies must be a list of strings"})
+            return
+        try:
+            result = get_pea_engine().commit_approval(proxies)
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        self._send_json(200, result)
+
+    def _handle_dispatch_outreach(self, body: dict):
+        state = normalize_state(body.get("state")) or "FL"
+        try:
+            age_min = int(body.get("age_min", 40))
+            age_max = int(body.get("age_max", 50))
+        except (TypeError, ValueError):
+            self._send_json(400, {"error": "age_min and age_max must be integers"})
+            return
+        if age_min < 0 or age_max < 0 or age_min > age_max:
+            self._send_json(400, {"error": "age_min and age_max must define a valid non-negative range"})
+            return
+        summary = get_database().get_cohort_summary(state=state, age_min=age_min, age_max=age_max)
+        self._send_json(200, {
+            "status": "DISPATCHED",
+            "state": state,
+            "cohort_n": summary["cohort_n"],
+            "message": f"Clinical outreach queued for {summary['cohort_n']:,} members in {state} (Age {age_min}-{age_max})."
+        })
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        post_handlers = {
+            "/api/commit_proxies": self._handle_commit_proxies,
+            "/api/dispatch_outreach": self._handle_dispatch_outreach,
+        }
+        handler = post_handlers.get(path)
+        if handler is None:
+            self._send_json(404, {"error": "Endpoint not found"})
             return
 
-        if path == "/api/commit_proxies":
-            proxies = body.get("proxies", [])
-            if not isinstance(proxies, list) or not all(isinstance(p, str) for p in proxies):
-                self._send_json(400, {"error": "proxies must be a list of strings"})
-                return
-            try:
-                result = get_pea_engine().commit_approval(proxies)
-            except ValueError as exc:
-                self._send_json(400, {"error": str(exc)})
-                return
-            self._send_json(200, result)
+        body = self._parse_json_body()
+        if body is not None:
+            handler(body)
+
+    def _serve_asset(self, rel_name: str):
+        if (
+            not rel_name
+            or "/" in rel_name
+            or "\\" in rel_name
+            or not rel_name.lower().endswith(".png")
+        ):
+            self._send_json(404, {"error": "Asset not found"})
             return
 
-        if path == "/api/dispatch_outreach":
-            state = str(body.get("state", "FL")).strip().upper() or "FL"
-            try:
-                age_min = int(body.get("age_min", 40))
-                age_max = int(body.get("age_max", 50))
-            except (TypeError, ValueError):
-                self._send_json(400, {"error": "age_min and age_max must be integers"})
-                return
-            if age_min < 0 or age_max < 0 or age_min > age_max:
-                self._send_json(400, {"error": "age_min and age_max must define a valid non-negative range"})
-                return
-            summary = get_database().get_cohort_summary(state=state, age_min=age_min, age_max=age_max)
-            self._send_json(200, {
-                "status": "DISPATCHED",
-                "state": state,
-                "cohort_n": summary["cohort_n"],
-                "message": f"Clinical outreach queued for {summary['cohort_n']:,} members in {state} (Age {age_min}-{age_max})."
-            })
+        asset_file = os.path.realpath(os.path.join(ASSETS_ROOT, rel_name))
+        if not asset_file.startswith(ASSETS_ROOT + os.sep) or not os.path.isfile(asset_file):
+            self._send_json(404, {"error": "Asset not found"})
             return
+
+        try:
+            with open(asset_file, "rb") as f:
+                st = os.fstat(f.fileno())
+                etag = f'W/"{st.st_mtime_ns}-{st.st_size}"'
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                data = f.read()
+        except (FileNotFoundError, IsADirectoryError):
+            self._send_json(404, {"error": "Asset not found"})
+            return
+
+        self._send_bytes(200, "image/png", data, extra_headers={"ETag": etag, "Cache-Control": "no-cache"})
+
+    def _handle_filter_cohort(self, query: dict):
+        state = normalize_state(query.get("state", ["FL"])[0])
+        try:
+            age_min = int(query.get("age_min", ["40"])[0])
+            age_max = int(query.get("age_max", ["50"])[0])
+        except ValueError:
+            self._send_json(400, {"error": "age_min and age_max must be valid integers"})
+            return
+
+        if age_min < 0 or age_max > 120 or age_min > age_max:
+            self._send_json(400, {"error": "age_min and age_max must be within 0..120 with age_min <= age_max"})
+            return
+
+        condition = query.get("condition", [""])[0].strip() or None
+        risk_tier = query.get("risk_tier", [""])[0].strip() or None
+
+        min_risk = None
+        min_aqi = None
+        if risk_tier == "high_pm25":
+            min_aqi = 100.0
+        elif risk_tier == "extreme":
+            min_risk = 0.80
+        elif risk_tier is not None:
+            self._send_json(400, {"error": f"Unsupported risk_tier: {risk_tier}"})
+            return
+
+        summary = get_database().get_cohort_summary(
+            state=state,
+            age_min=age_min,
+            age_max=age_max,
+            condition=condition,
+            min_risk=min_risk,
+            min_aqi=min_aqi,
+        )
+        self._send_json(200, {"summary": summary})
+
+    def _handle_chart_data(self, query: dict):
+        chart_type = query.get("type", ["state_comparison"])[0]
+        state = query.get("state", ["FL"])[0]
+        db = get_database()
+
+        if chart_type == "state_comparison":
+            states_agg = db.get_state_aggregates()
+            data = {
+                "states": [s["state"] for s in states_agg],
+                "costs": [s["median_cost"] for s in states_agg],
+                "risks": [s["mean_risk"] for s in states_agg],
+                "hccs": [s["mean_hcc"] for s in states_agg],
+                "copd_rates": [s["copd_rate"] for s in states_agg]
+            }
+        elif chart_type == "longitudinal_trend":
+            data = db.get_longitudinal_monthly_trends(state=state)
+        elif chart_type == "age_gradient":
+            data = db.get_age_gradient_data(state=state)
+        else:
+            self._send_json(400, {"error": f"Unknown chart type: {chart_type}"})
+            return
+
+        self._send_json(200, data)
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
 
-        if path in ["/", "/index.html"]:
+        if path in ("/", "/index.html"):
             self._send_html(200, HTML_TEMPLATE)
             return
 
         if path.startswith("/assets/"):
-            rel_name = path[len("/assets/"):]
-            assets_root = os.path.realpath(os.path.join(BASE_DIR, "assets"))
-            if (
-                not rel_name
-                or "/" in rel_name
-                or "\\" in rel_name
-                or not rel_name.lower().endswith(".png")
-            ):
-                self._send_json(404, {"error": "Asset not found"})
-                return
-            asset_file = os.path.realpath(os.path.join(assets_root, rel_name))
-            if not asset_file.startswith(assets_root + os.sep) or not os.path.isfile(asset_file):
-                self._send_json(404, {"error": "Asset not found"})
-                return
-            with open(asset_file, "rb") as f:
-                data = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/png")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            self._serve_asset(path[len("/assets/"):])
             return
 
         if path == "/api/surface":
@@ -780,93 +856,45 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/filter_cohort":
-            state = query.get("state", ["FL"])[0].strip().upper()
-            try:
-                age_min = int(query.get("age_min", ["40"])[0])
-                age_max = int(query.get("age_max", ["50"])[0])
-            except ValueError:
-                self._send_json(400, {"error": "age_min and age_max must be valid integers"})
-                return
-
-            if age_min < 0 or age_max > 120 or age_min > age_max:
-                self._send_json(400, {"error": "age_min and age_max must be within 0..120 with age_min <= age_max"})
-                return
-
-            condition = query.get("condition", [""])[0].strip() or None
-            risk_tier = query.get("risk_tier", [""])[0].strip() or None
-
-            min_risk = None
-            min_aqi = None
-            if risk_tier == "high_pm25":
-                min_aqi = 100.0
-            elif risk_tier == "extreme":
-                min_risk = 0.80
-            elif risk_tier is not None:
-                self._send_json(400, {"error": f"Unsupported risk_tier: {risk_tier}"})
-                return
-
-            db = get_database()
-            summary = db.get_cohort_summary(
-                state=state if state != "ALL" else None,
-                age_min=age_min,
-                age_max=age_max,
-                condition=condition,
-                min_risk=min_risk,
-                min_aqi=min_aqi,
-            )
-            self._send_json(200, {"summary": summary})
+            self._handle_filter_cohort(query)
             return
 
         if path == "/api/chart_data":
-            chart_type = query.get("type", ["state_comparison"])[0]
-            state = query.get("state", ["FL"])[0]
-            db = get_database()
-
-            if chart_type == "state_comparison":
-                states_agg = db.get_state_aggregates()
-                data = {
-                    "states": [s["state"] for s in states_agg],
-                    "costs": [s["median_cost"] for s in states_agg],
-                    "risks": [s["mean_risk"] for s in states_agg],
-                    "hccs": [s["mean_hcc"] for s in states_agg],
-                    "copd_rates": [s["copd_rate"] for s in states_agg]
-                }
-            elif chart_type == "longitudinal_trend":
-                data = db.get_longitudinal_monthly_trends(state=state)
-            elif chart_type == "age_gradient":
-                data = db.get_age_gradient_data(state=state)
-            else:
-                self._send_json(400, {"error": f"Unknown chart type: {chart_type}"})
-                return
-
-            self._send_json(200, data)
+            self._handle_chart_data(query)
             return
 
         self._send_json(404, {"error": "Not found"})
 
     def _get_surface_response(self, name: str, state_param: str = "FL"):
+        renderers = {
+            "dashboard": self._render_dashboard_surface,
+            "analytics": self._render_analytics_surface,
+            "cohort_fl": lambda: self._render_cohort_surface("FL"),
+            "cohort_ca": lambda: self._render_cohort_surface("CA"),
+            "interventions": lambda: self._render_interventions_surface(state_param),
+            "hitl": self._render_hitl_surface,
+        }
+        renderer = renderers.get(name)
+        return renderer() if renderer is not None else None
+
+    def _render_dashboard_surface(self):
         db = get_database()
-        nl2sql = get_nl2sql_engine()
-        pie = get_pie_engine()
-        pea = get_pea_engine()
+        fl_summary = db.get_cohort_summary(state="FL", age_min=40, age_max=50)
+        state_aggs = db.get_state_aggregates()
+        total_lives = sum(int(r["count"]) for r in state_aggs)
+        agg_map = {r["state"]: r for r in state_aggs}
+        fl_agg = agg_map.get("FL", {"mean_risk": 0.88, "mean_aqi": 135.5, "median_cost": 10796})
+        ca_agg = agg_map.get("CA", {"mean_risk": 0.82, "mean_aqi": 132.1, "median_cost": 8920})
+        tx_agg = agg_map.get("TX", {"mean_risk": 0.83, "mean_aqi": 114.1, "median_cost": 8783})
+        fl_zips = html_lib.escape(", ".join(fl_summary.get("top_zips") or ["33010", "33142"]))
 
-        if name == "dashboard":
-            all_summary = db.get_cohort_summary(state=None, age_min=None, age_max=None)
-            fl_summary = db.get_cohort_summary(state="FL", age_min=40, age_max=50)
-            state_aggs = db.get_state_aggregates()
-            agg_map = {r["state"]: r for r in state_aggs}
-            fl_agg = agg_map.get("FL", {"mean_risk": 0.88, "mean_aqi": 135.5, "median_cost": 10796})
-            ca_agg = agg_map.get("CA", {"mean_risk": 0.82, "mean_aqi": 132.1, "median_cost": 8920})
-            tx_agg = agg_map.get("TX", {"mean_risk": 0.83, "mean_aqi": 114.1, "median_cost": 8783})
-            fl_zips = html_lib.escape(", ".join(fl_summary.get("top_zips") or ["33010", "33142"]))
-
-            html = f"""
+        html = f"""
             <div class="space-y-6">
               <!-- KPI Summary Row -->
               <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div class="card-base p-5 rounded-2xl">
                   <div class="text-xs font-bold text-slate-500 uppercase tracking-wider">Monitored Lives</div>
-                  <div class="text-3xl font-black text-slate-900 dark:text-white mt-1">{all_summary['cohort_n']:,}</div>
+                  <div class="text-3xl font-black text-slate-900 dark:text-white mt-1">{total_lives:,}</div>
                   <div class="text-xs text-slate-500 mt-1 flex items-center gap-1.5">
                     <span class="inline-block w-2 h-2 rounded-full bg-emerald-500"></span>
                     {len(state_aggs)} States Active Coverage
@@ -875,13 +903,13 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
 
                 <div class="card-base p-5 rounded-2xl">
                   <div class="text-xs font-bold text-slate-500 uppercase tracking-wider">Baseline Median Cost</div>
-                  <div class="text-3xl font-black text-slate-900 dark:text-white mt-1">${all_summary['baseline_cost']:,.0f}</div>
+                  <div class="text-3xl font-black text-slate-900 dark:text-white mt-1">${fl_summary['baseline_cost']:,.0f}</div>
                   <div class="text-xs text-slate-500 mt-1">National annual incurred claims</div>
                 </div>
 
                 <div class="card-base p-5 rounded-2xl">
                   <div class="text-xs font-bold text-slate-500 uppercase tracking-wider">CMS-HCC Risk Baseline</div>
-                  <div class="text-3xl font-black text-slate-900 dark:text-white mt-1">{all_summary['baseline_hcc']:.2f}</div>
+                  <div class="text-3xl font-black text-slate-900 dark:text-white mt-1">{fl_summary['baseline_hcc']:.2f}</div>
                   <div class="text-xs text-slate-500 mt-1">CMS clinical demographic baseline</div>
                 </div>
 
@@ -969,7 +997,7 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
                 <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
                     <h3 class="text-base font-bold text-slate-900 dark:text-white">State-by-State Incurred Claims vs National Baseline</h3>
-                    <p class="text-xs text-slate-500">Interactive comparison across all {len(state_aggs)} active monitoring states (Green dashed line = ${all_summary['baseline_cost']:,.0f} National Baseline)</p>
+                    <p class="text-xs text-slate-500">Interactive comparison across all {len(state_aggs)} active monitoring states (Green dashed line = ${fl_summary['baseline_cost']:,.0f} National Baseline)</p>
                   </div>
                   <span class="text-xs font-semibold px-3 py-1 rounded-full bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
                     Live SQLite Aggregation
@@ -981,11 +1009,11 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
               </div>
             </div>
             """
-            return {"html": html}
+        return {"html": html}
 
-        elif name == "analytics":
-            fl_init = db.get_cohort_summary(state="FL", age_min=40, age_max=50)
-            html = f"""
+    def _render_analytics_surface(self):
+        fl_init = get_database().get_cohort_summary(state="FL", age_min=40, age_max=50)
+        html = f"""
             <div class="space-y-6">
               
               <!-- Interactive Filter Controls Toolbar -->
@@ -1190,23 +1218,21 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
 
             </div>
             """
-            return {"html": html}
+        return {"html": html}
 
-        elif name in ["cohort_fl", "cohort_ca"]:
-            st = "FL" if name == "cohort_fl" else "CA"
-            res = nl2sql.resolve_cohort(f"{st} members age 40 to 50", state=st, age_min=40, age_max=50)
-            s = res["summary"]
-            zips = html_lib.escape(", ".join(s.get("top_zips") or [])) or "All ZIPs"
-            cost_dir = "higher" if s["cost_delta_pct"] >= 0 else "lower"
-            hcc_dir = "lower" if s["hcc_delta_pct"] < 0 else "higher"
-            is_paradox = s["cost_delta_pct"] > 0 and s["hcc_delta_pct"] < 0
-            insight_heading = "Actuarial Paradox Insight" if is_paradox else "Cohort Cost vs. Clinical Profile"
-            cost_sign = "▲ +" if s["cost_delta_pct"] >= 0 else "▼ "
-            hcc_sign = "▲ +" if s["hcc_delta_pct"] >= 0 else "▼ "
-            copd_sign = "▲ +" if s["copd_delta_pct"] >= 0 else "▼ "
-            risk_sign = "▲ +" if s["risk_delta_pct"] >= 0 else "▼ "
+    def _render_cohort_surface(self, st: str):
+        s = get_database().get_cohort_summary(state=st, age_min=40, age_max=50)
+        zips = html_lib.escape(", ".join(s.get("top_zips") or [])) or "All ZIPs"
+        cost_dir = "higher" if s["cost_delta_pct"] >= 0 else "lower"
+        hcc_dir = "lower" if s["hcc_delta_pct"] < 0 else "higher"
+        is_paradox = s["cost_delta_pct"] > 0 and s["hcc_delta_pct"] < 0
+        insight_heading = "Actuarial Paradox Insight" if is_paradox else "Cohort Cost vs. Clinical Profile"
+        cost_sign = _delta_prefix(s["cost_delta_pct"])
+        hcc_sign = _delta_prefix(s["hcc_delta_pct"])
+        copd_sign = _delta_prefix(s["copd_delta_pct"])
+        risk_sign = _delta_prefix(s["risk_delta_pct"])
 
-            html = f"""
+        html = f"""
             <div class="space-y-6">
               <!-- Cohort Header -->
               <div class="card-base p-6 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -1291,24 +1317,22 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
               </div>
             </div>
             """
-            return {"html": html}
+        return {"html": html}
 
-        elif name == "interventions":
-            st = (state_param or "FL").strip().upper()
-            if st == "ALL":
-                st = "FL"
-            summary = db.get_cohort_summary(state=st, age_min=40, age_max=50)
-            intv_res = pie.generate_interventions(cohort_summary=summary, state=st, age_min=40, age_max=50)
-            loading_val = summary["unpriced_liability"]
-            fc = intv_res["fact_checking"]
-            safe_st = html_lib.escape(st)
-            safe_pricing_action = html_lib.escape(intv_res["pricing_intervention"]["primary_action"])
-            safe_clinical_action = html_lib.escape(intv_res["clinical_intervention"]["primary_action"])
-            safe_margin = html_lib.escape(intv_res["pricing_intervention"]["margin_protection"])
-            safe_zips = html_lib.escape(", ".join(intv_res["pricing_intervention"]["target_zips"]) or f"{st} ZIPs")
-            back_surface = "cohort_ca" if st == "CA" else "cohort_fl"
+    def _render_interventions_surface(self, state_param: str):
+        st = normalize_state(state_param) or "FL"
+        summary = get_database().get_cohort_summary(state=st, age_min=40, age_max=50)
+        intv_res = get_pie_engine().generate_interventions(cohort_summary=summary, state=st, age_min=40, age_max=50)
+        loading_val = summary["unpriced_liability"]
+        fc = intv_res["fact_checking"]
+        safe_st = html_lib.escape(st)
+        safe_pricing_action = html_lib.escape(intv_res["pricing_intervention"]["primary_action"])
+        safe_clinical_action = html_lib.escape(intv_res["clinical_intervention"]["primary_action"])
+        safe_margin = html_lib.escape(intv_res["pricing_intervention"]["margin_protection"])
+        safe_zips = html_lib.escape(", ".join(intv_res["pricing_intervention"]["target_zips"]) or f"{st} ZIPs")
+        back_surface = "cohort_ca" if st == "CA" else "cohort_fl"
 
-            html = f"""
+        html = f"""
             <div class="space-y-6">
               <!-- Interventions Header -->
               <div class="card-base p-6 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -1444,14 +1468,45 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
               </div>
             </div>
             """
-            return {"html": html}
+        return {"html": html}
 
-        elif name == "hitl":
-            enrich = pea.run_enrichment_pipeline("Help me find non-clinical ZIP-level drivers of cost not captured by HCC")
-            proxy_names = [p["name"] for p in enrich["s2"]["proxies"]]
-            proxy_names_js = html_lib.escape(json.dumps(proxy_names), quote=True)
+    def _render_hitl_surface(self):
+        enrich = get_pea_engine().run_enrichment_pipeline(
+            "Help me find non-clinical ZIP-level drivers of cost not captured by HCC"
+        )
+        s1 = enrich["s1"]
+        s2 = enrich["s2"]
+        desc_by_name = {c["name"]: c.get("description", "") for c in enrich["intake"]["candidates"]}
+        proxy_names = [p["name"] for p in s2["proxies"]]
+        proxy_names_js = html_lib.escape(json.dumps(proxy_names), quote=True)
 
-            html = f"""
+        proxy_cards = []
+        for idx, proxy in enumerate(s2["proxies"], 1):
+            pname = html_lib.escape(proxy["name"])
+            pdesc = html_lib.escape(desc_by_name.get(proxy["name"], "Candidate non-clinical proxy feature"))
+            proxy_cards.append(f"""
+                <div class="card-base p-5 rounded-2xl space-y-3">
+                  <div class="flex justify-between items-start">
+                    <div>
+                      <div class="text-sm font-bold text-slate-900 dark:text-slate-100">{idx}. {pname}</div>
+                      <div class="text-xs text-slate-500 mt-0.5">{pdesc}</div>
+                    </div>
+                    <span class="text-xs px-2.5 py-0.5 rounded-full badge-pass font-bold">r = {proxy['correlation_r']:.2f} (p &lt; 0.001)</span>
+                  </div>
+                  <div class="grid grid-cols-2 gap-3 text-xs pt-1">
+                    <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                      <div class="text-slate-500">Time Stability</div>
+                      <div class="font-bold text-slate-800 dark:text-slate-200 mt-0.5">{proxy['time_stability']*100:.0f}% Temporal Stability</div>
+                    </div>
+                    <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                      <div class="text-slate-500">Variance Inflation (VIF)</div>
+                      <div class="font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">{proxy['vif']:.2f} (Low Collinearity)</div>
+                    </div>
+                  </div>
+                </div>""")
+        proxy_cards_html = "\n".join(proxy_cards)
+
+        html = f"""
             <div class="space-y-6">
               <!-- Header -->
               <div class="card-base p-6 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -1478,47 +1533,7 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
 
               <!-- Candidate Proxies Evaluated -->
               <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                <!-- Proxy 1 -->
-                <div class="card-base p-5 rounded-2xl space-y-3">
-                  <div class="flex justify-between items-start">
-                    <div>
-                      <div class="text-sm font-bold text-slate-900 dark:text-slate-100">1. PDI_AQI_PM25_Proxy</div>
-                      <div class="text-xs text-slate-500 mt-0.5">Continuous EPA PM2.5 particulate concentration index</div>
-                    </div>
-                    <span class="text-xs px-2.5 py-0.5 rounded-full badge-pass font-bold">r = 0.33 (p &lt; 0.001)</span>
-                  </div>
-                  <div class="grid grid-cols-2 gap-3 text-xs pt-1">
-                    <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                      <div class="text-slate-500">Time Stability</div>
-                      <div class="font-bold text-slate-800 dark:text-slate-200 mt-0.5">89% Temporal Stability</div>
-                    </div>
-                    <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                      <div class="text-slate-500">Variance Inflation (VIF)</div>
-                      <div class="font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">1.18 (Low Collinearity)</div>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Proxy 2 -->
-                <div class="card-base p-5 rounded-2xl space-y-3">
-                  <div class="flex justify-between items-start">
-                    <div>
-                      <div class="text-sm font-bold text-slate-900 dark:text-slate-100">2. Structural_Transit_Barrier_Proxy</div>
-                      <div class="text-xs text-slate-500 mt-0.5">Public transit desert & care access impedance index</div>
-                    </div>
-                    <span class="text-xs px-2.5 py-0.5 rounded-full badge-pass font-bold">r = 0.31 (p &lt; 0.001)</span>
-                  </div>
-                  <div class="grid grid-cols-2 gap-3 text-xs pt-1">
-                    <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                      <div class="text-slate-500">Time Stability</div>
-                      <div class="font-bold text-slate-800 dark:text-slate-200 mt-0.5">86% Temporal Stability</div>
-                    </div>
-                    <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                      <div class="text-slate-500">Variance Inflation (VIF)</div>
-                      <div class="font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">1.22 (Low Collinearity)</div>
-                    </div>
-                  </div>
-                </div>
+                {proxy_cards_html}
               </div>
 
               <!-- S1-S3 Validation Gates -->
@@ -1527,14 +1542,14 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
                 <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-center">
                   <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                     <div class="text-xs text-slate-500">Gate S1: Semantic Similarity</div>
-                    <div class="text-lg font-black text-emerald-600 dark:text-emerald-400 mt-1">PASS</div>
-                    <div class="text-xs text-slate-500 mt-0.5">Silhouette Score: 0.72</div>
+                    <div class="text-lg font-black text-emerald-600 dark:text-emerald-400 mt-1">{html_lib.escape(s1['status'])}</div>
+                    <div class="text-xs text-slate-500 mt-0.5">Silhouette Score: {s1['silhouette_score']:.2f}</div>
                   </div>
 
                   <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                     <div class="text-xs text-slate-500">Gate S2: R² Residual Gain</div>
-                    <div class="text-lg font-black text-emerald-600 dark:text-emerald-400 mt-1">PASS (+11.4%)</div>
-                    <div class="text-xs text-slate-500 mt-0.5">Unexplained Cost Variance: -18.2%</div>
+                    <div class="text-lg font-black text-emerald-600 dark:text-emerald-400 mt-1">{html_lib.escape(s2['status'])} (+{s2['combined_r2_gain_pct']:.1f}%)</div>
+                    <div class="text-xs text-slate-500 mt-0.5">Unexplained Cost Variance: -{s2['unexplained_variance_reduction_pct']:.1f}%</div>
                   </div>
 
                   <div class="p-4 rounded-xl bg-purple-50/60 dark:bg-slate-900 border border-purple-200 dark:border-purple-900/60">
@@ -1546,9 +1561,7 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
               </div>
             </div>
             """
-            return {"html": html}
-
-        return None
+        return {"html": html}
 
 
 def main():

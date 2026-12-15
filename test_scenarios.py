@@ -41,7 +41,6 @@ from ui import generate_canvas_html
 from ui.a2ui_catalog import make_button
 from ui.templates_cohort import get_cohort_comparison_surface
 from ui.templates_dashboard import get_executive_dashboard_surface, render_dashboard_a2ui
-from ui.templates_interventions import get_actionable_interventions_surface
 from ui.vega_specs import (
     get_cohort_comparison_vega_spec,
     get_cost_vs_hcc_scatter_spec,

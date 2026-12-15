@@ -7,7 +7,9 @@ Strictly conforms to A2UI v0.8 Schema & BasicCatalog components:
 """
 
 import json
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional
+
+PERMITTED_ICONS = frozenset({"payment", "favorite", "check", "warning", "analytics"})
 
 
 def begin_rendering(surface_id: str, root_id: str) -> Dict[str, Any]:
@@ -41,6 +43,19 @@ def data_model_update(surface_id: str, path: str = "/", contents: Optional[List[
     }
 
 
+def build_surface(
+    surface_id: str,
+    root_id: str,
+    components: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Wraps component definitions into the standard 3-message A2UI v0.8 surface envelope."""
+    return [
+        begin_rendering(surface_id, root_id),
+        surface_update(surface_id, components),
+        data_model_update(surface_id, path="/", contents=[]),
+    ]
+
+
 def make_text(
     comp_id: str,
     text: Optional[str] = None,
@@ -48,15 +63,14 @@ def make_text(
     usage_hint: str = "body"
 ) -> Dict[str, Any]:
     """Builds a Text component with literalString or data binding path."""
-    text_prop: Dict[str, Any] = {}
     if text is not None:
-        text_prop["literalString"] = str(text)
+        text_prop: Dict[str, Any] = {"literalString": str(text)}
     elif path is not None:
-        text_prop["path"] = str(path)
+        text_prop = {"path": str(path)}
     else:
-        text_prop["literalString"] = ""
+        text_prop = {"literalString": ""}
 
-    comp: Dict[str, Any] = {
+    return {
         "id": comp_id,
         "component": {
             "Text": {
@@ -65,7 +79,6 @@ def make_text(
             }
         }
     }
-    return comp
 
 
 def make_column(
@@ -125,6 +138,17 @@ def make_card(
     }
 
 
+def _encode_action_value(value: Any) -> Dict[str, Any]:
+    """Encodes an A2UI action context value (checks bool before int/float since bool subclasses int)."""
+    if isinstance(value, bool):
+        return {"literalBoolean": value}
+    if isinstance(value, (int, float)):
+        return {"literalNumber": value}
+    if isinstance(value, (list, dict)):
+        return {"literalString": json.dumps(value)}
+    return {"literalString": str(value)}
+
+
 def make_button(
     comp_id: str,
     child_id: str,
@@ -133,18 +157,11 @@ def make_button(
     primary: bool = False
 ) -> Dict[str, Any]:
     """Builds a Button component with action handler and context."""
-    ctx_list = []
-    if action_context:
-        for k, v in action_context.items():
-            if isinstance(v, bool):
-                ctx_list.append({"key": k, "value": {"literalBoolean": v}})
-            elif isinstance(v, (int, float)):
-                ctx_list.append({"key": k, "value": {"literalNumber": v}})
-            elif isinstance(v, (list, dict)):
-                ctx_list.append({"key": k, "value": {"literalString": json.dumps(v)}})
-            else:
-                ctx_list.append({"key": k, "value": {"literalString": str(v)}})
-
+    ctx_list = (
+        [{"key": k, "value": _encode_action_value(v)} for k, v in action_context.items()]
+        if action_context
+        else []
+    )
     return {
         "id": comp_id,
         "component": {
@@ -158,6 +175,21 @@ def make_button(
             }
         }
     }
+
+
+def make_labeled_button(
+    comp_id: str,
+    text_id: str,
+    label: str,
+    action_name: str,
+    action_context: Optional[Dict[str, Any]] = None,
+    primary: bool = False,
+) -> List[Dict[str, Any]]:
+    """Builds a Button component paired with its Text label component."""
+    return [
+        make_button(comp_id, text_id, action_name=action_name, action_context=action_context, primary=primary),
+        make_text(text_id, label, usage_hint="body"),
+    ]
 
 
 def make_image(
@@ -186,8 +218,7 @@ def make_icon(
     icon_name: str = "analytics"
 ) -> Dict[str, Any]:
     """Builds an Icon component. Permitted: 'payment', 'favorite', 'check', 'warning', 'analytics'."""
-    allowed = ["payment", "favorite", "check", "warning", "analytics"]
-    valid_icon = icon_name if icon_name in allowed else "analytics"
+    valid_icon = icon_name if icon_name in PERMITTED_ICONS else "analytics"
     return {
         "id": comp_id,
         "component": {

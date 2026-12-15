@@ -10,22 +10,23 @@ Displays side-by-side metric comparison tiles for the selected cohort vs. popula
 
 from typing import Any, Dict, List, Optional
 from ui.a2ui_catalog import (
-    begin_rendering,
-    surface_update,
-    data_model_update,
+    build_surface,
     make_text,
     make_column,
     make_row,
     make_card,
-    make_button,
-    make_icon,
-    make_divider,
-    format_a2ui_payload
+    make_labeled_button,
+    format_a2ui_payload,
 )
 
 
 def _safe_pct_delta(value: float, baseline: float) -> float:
     return ((value - baseline) / baseline) * 100 if baseline else 0.0
+
+
+def _format_delta_badge(delta_pct: float, suffix: str) -> str:
+    prefix = "▲ +" if delta_pct >= 0 else "▼ "
+    return f"{prefix}{delta_pct:.1f}% {suffix}"
 
 
 def get_cohort_comparison_surface(
@@ -53,15 +54,16 @@ def get_cohort_comparison_surface(
     copd_delta = _safe_pct_delta(cohort_copd, baseline_copd)
     risk_delta = _safe_pct_delta(cohort_risk, baseline_risk)
 
+    is_paradox = cost_delta > 0 and hcc_delta < 0
     cost_diff = cohort_cost - baseline_cost
     cost_diff_str = f"+${cost_diff:,.0f}" if cost_diff >= 0 else f"-${abs(cost_diff):,.0f}"
-    cost_badge = f"{'▲ +' if cost_delta >= 0 else '▼ '}{cost_delta:.1f}% ({cost_diff_str}/mbr)"
-    hcc_note = "Unpriced Risk Paradox" if (cost_delta > 0 and hcc_delta < 0) else "vs. Baseline Clinical Risk"
-    hcc_badge = f"{'▲ +' if hcc_delta >= 0 else '▼ '}{hcc_delta:.1f}% ({hcc_note})"
-    copd_badge = f"{'▲ +' if copd_delta >= 0 else '▼ '}{copd_delta:.1f}% Relative Prevalence"
-    risk_badge = f"{'▲ +' if risk_delta >= 0 else '▼ '}{risk_delta:.1f}% vs. Reference Benchmark"
+    hcc_note = "Unpriced Risk Paradox" if is_paradox else "vs. Baseline Clinical Risk"
 
-    is_paradox = cost_delta > 0 and hcc_delta < 0
+    cost_badge = _format_delta_badge(cost_delta, f"({cost_diff_str}/mbr)")
+    hcc_badge = _format_delta_badge(hcc_delta, f"({hcc_note})")
+    copd_badge = _format_delta_badge(copd_delta, "Relative Prevalence")
+    risk_badge = _format_delta_badge(risk_delta, "vs. Reference Benchmark")
+
     paradox_title = "Actuarial Paradox Detected" if is_paradox else "Cohort Cost vs. Clinical Risk Profile"
     cost_phrase = f"{abs(cost_delta):.1f}% {'higher' if cost_delta >= 0 else 'lower'} median medical costs"
     hcc_phrase = f"{abs(hcc_delta):.1f}% {'lower' if hcc_delta < 0 else 'higher'} CMS-HCC clinical risk score"
@@ -123,14 +125,10 @@ def get_cohort_comparison_surface(
 
         # Row 1: Cost & HCC
         make_row("m_row_1", ["tile_cost", "tile_hcc"], distribution="spaceEvenly"),
-
-        # Tile 1: Cost Disparity
         make_column("tile_cost", ["cost_label", "cost_comp_val", "cost_delta_badge"]),
         make_text("cost_label", "Median Incurred Claims Cost", usage_hint="caption"),
         make_text("cost_comp_val", f"${cohort_cost:,.0f} vs ${baseline_cost:,.0f}", usage_hint="h3"),
         make_text("cost_delta_badge", cost_badge, usage_hint="callout"),
-
-        # Tile 2: Clinical HCC Score
         make_column("tile_hcc", ["hcc_label", "hcc_comp_val", "hcc_delta_badge"]),
         make_text("hcc_label", "Average Clinical HCC Risk Score", usage_hint="caption"),
         make_text("hcc_comp_val", f"{cohort_hcc:.2f} vs {baseline_hcc:.2f}", usage_hint="h3"),
@@ -138,14 +136,10 @@ def get_cohort_comparison_surface(
 
         # Row 2: COPD Prevalence & Environmental Risk
         make_row("m_row_2", ["tile_copd", "tile_env"], distribution="spaceEvenly"),
-
-        # Tile 3: COPD Prevalence
         make_column("tile_copd", ["copd_label", "copd_comp_val", "copd_delta_badge"]),
         make_text("copd_label", "COPD / Chronic Respiratory Rate", usage_hint="caption"),
         make_text("copd_comp_val", f"{cohort_copd*100:.1f}% vs {baseline_copd*100:.1f}%", usage_hint="h3"),
         make_text("copd_delta_badge", copd_badge, usage_hint="callout"),
-
-        # Tile 4: Environmental Risk Index
         make_column("tile_env", ["env_label", "env_comp_val", "env_delta_badge"]),
         make_text("env_label", "Composite Environmental Risk Index", usage_hint="caption"),
         make_text("env_comp_val", f"{cohort_risk:.2f} vs {baseline_risk:.2f}", usage_hint="h3"),
@@ -164,33 +158,24 @@ def get_cohort_comparison_surface(
         make_text("c_act_prompt", "Next Best Clinical & Underwriting Actions:", usage_hint="caption"),
         make_row("c_act_btn_row", ["btn_gen_intervention", "btn_back_dash"], distribution="start"),
 
-        # Button 1: Generate Intervention (Primary)
-        make_button(
+        *make_labeled_button(
             "btn_gen_intervention",
             "btn_gen_txt",
+            "Generate Tailored Interventions (PIE Engine)",
             action_name="generate_intervention",
             action_context=btn_context,
-            primary=True
+            primary=True,
         ),
-        make_text("btn_gen_txt", "Generate Tailored Interventions (PIE Engine)", usage_hint="body"),
-
-        # Button 2: Back to Dashboard
-        make_button(
+        *make_labeled_button(
             "btn_back_dash",
             "btn_back_txt",
+            "Back to National Overview",
             action_name="get_dashboard",
             action_context={},
-            primary=False
         ),
-        make_text("btn_back_txt", "Back to National Overview", usage_hint="body")
     ]
 
-    messages = [
-        begin_rendering(surface_id, root_id),
-        surface_update(surface_id, components),
-        data_model_update(surface_id, path="/", contents=[])
-    ]
-    return messages
+    return build_surface(surface_id, root_id, components)
 
 
 def render_cohort_a2ui(**kwargs) -> str:

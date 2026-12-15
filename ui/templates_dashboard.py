@@ -9,18 +9,14 @@ Renders Looker-style multi-tile dashboard:
 
 from typing import Any, Dict, List
 from ui.a2ui_catalog import (
-    begin_rendering,
-    surface_update,
-    data_model_update,
+    build_surface,
     make_text,
     make_column,
     make_row,
     make_card,
-    make_button,
+    make_labeled_button,
     make_image,
-    make_icon,
-    make_divider,
-    format_a2ui_payload
+    format_a2ui_payload,
 )
 
 
@@ -62,23 +58,15 @@ def get_executive_dashboard_surface(
         # KPI Container Card
         make_card("kpi_card", "kpi_row", elevation=2),
         make_row("kpi_row", ["kpi_lives", "kpi_cost", "kpi_hcc", "kpi_liability"], distribution="spaceEvenly"),
-
-        # KPI 1: Monitored Lives
         make_column("kpi_lives", ["kpi_lives_title", "kpi_lives_val"]),
         make_text("kpi_lives_title", "Monitored Population", usage_hint="caption"),
         make_text("kpi_lives_val", f"{total_lives:,} Lives", usage_hint="h3"),
-
-        # KPI 2: Baseline Cost
         make_column("kpi_cost", ["kpi_cost_title", "kpi_cost_val"]),
         make_text("kpi_cost_title", "Baseline Median Cost", usage_hint="caption"),
         make_text("kpi_cost_val", f"${baseline_cost:,.0f}", usage_hint="h3"),
-
-        # KPI 3: Avg Clinical HCC
         make_column("kpi_hcc", ["kpi_hcc_title", "kpi_hcc_val"]),
         make_text("kpi_hcc_title", "Avg Clinical HCC Risk", usage_hint="caption"),
         make_text("kpi_hcc_val", f"{baseline_hcc:.2f}", usage_hint="h3"),
-
-        # KPI 4: Unpriced Liability Gap
         make_column("kpi_liability", ["kpi_liab_title", "kpi_liab_val"]),
         make_text("kpi_liab_title", "Unpriced Risk Gap", usage_hint="caption"),
         make_text("kpi_liab_val", unpriced_gap, usage_hint="h3"),
@@ -126,43 +114,31 @@ def get_executive_dashboard_surface(
         make_text("action_prompt", "Cohort Drill-Down & Actuarial Actions:", usage_hint="caption"),
         make_row("action_row", ["btn_fl", "btn_ca", "btn_enrich"], distribution="start"),
 
-        # Action 1: Florida Drilldown
-        make_button(
+        *make_labeled_button(
             "btn_fl",
             "btn_fl_txt",
+            "Drilldown: Florida Hot Spot (Age 40-50)",
             action_name="get_cohort_stats",
             action_context={"state": "FL", "age_min": 40, "age_max": 50},
-            primary=True
+            primary=True,
         ),
-        make_text("btn_fl_txt", "Drilldown: Florida Hot Spot (Age 40-50)", usage_hint="body"),
-
-        # Action 2: California Drilldown
-        make_button(
+        *make_labeled_button(
             "btn_ca",
             "btn_ca_txt",
+            "Drilldown: California Hot Spot (Age 40-50)",
             action_name="get_cohort_stats",
             action_context={"state": "CA", "age_min": 40, "age_max": 50},
-            primary=False
         ),
-        make_text("btn_ca_txt", "Drilldown: California Hot Spot (Age 40-50)", usage_hint="body"),
-
-        # Action 3: Actuarial Enrichment
-        make_button(
+        *make_labeled_button(
             "btn_enrich",
             "btn_enrich_txt",
+            "Run Actuarial Enrichment (PQA/PEA)",
             action_name="run_actuarial_enrichment",
             action_context={"target": "non_clinical_proxies"},
-            primary=False
         ),
-        make_text("btn_enrich_txt", "Run Actuarial Enrichment (PQA/PEA)", usage_hint="body")
     ]
 
-    messages = [
-        begin_rendering(surface_id, root_id),
-        surface_update(surface_id, components),
-        data_model_update(surface_id, path="/", contents=[])
-    ]
-    return messages
+    return build_surface(surface_id, root_id, components)
 
 
 def render_dashboard_a2ui() -> str:

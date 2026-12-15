@@ -9,17 +9,14 @@ Uses an A2UI data-bound list and structured cards to render persona-specific int
 
 from typing import Any, Dict, List, Optional
 from ui.a2ui_catalog import (
-    begin_rendering,
-    surface_update,
-    data_model_update,
+    build_surface,
     make_text,
     make_column,
     make_row,
     make_card,
-    make_button,
+    make_labeled_button,
     make_icon,
-    make_divider,
-    format_a2ui_payload
+    format_a2ui_payload,
 )
 
 
@@ -195,38 +192,31 @@ def get_actionable_interventions_surface(
         # Action Buttons
         make_card("intv_actions_card", "intv_btn_row", elevation=1),
         make_row("intv_btn_row", ["btn_dispatch", "btn_export_memo", "btn_back_cohort"], distribution="start"),
-        make_button(
+        *make_labeled_button(
             "btn_dispatch",
             "btn_disp_txt",
+            "Dispatch Clinical Campaign",
             action_name="dispatch_clinical_campaign",
             action_context={"cohort_id": resolved_cohort_id, "campaign_type": "smart_nebulizer"},
-            primary=True
+            primary=True,
         ),
-        make_text("btn_disp_txt", "Dispatch Clinical Campaign", usage_hint="body"),
-        make_button(
+        *make_labeled_button(
             "btn_export_memo",
             "btn_memo_txt",
+            "Export Pricing Memo",
             action_name="export_pricing_memo",
             action_context={"cohort_id": resolved_cohort_id, "loading": unpriced_loading},
-            primary=False
         ),
-        make_text("btn_memo_txt", "Export Pricing Memo", usage_hint="body"),
-        make_button(
+        *make_labeled_button(
             "btn_back_cohort",
             "btn_back_c_txt",
+            "Back to Cohort",
             action_name="get_cohort_stats",
             action_context=back_context,
-            primary=False
         ),
-        make_text("btn_back_c_txt", "Back to Cohort", usage_hint="body")
     ]
 
-    messages = [
-        begin_rendering(surface_id, root_id),
-        surface_update(surface_id, components),
-        data_model_update(surface_id, path="/", contents=[])
-    ]
-    return messages
+    return build_surface(surface_id, root_id, components)
 
 
 def render_interventions_a2ui(**kwargs) -> str:

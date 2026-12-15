@@ -5,7 +5,6 @@ Simulates end-to-end user journeys for Gemini Enterprise, ADK, and A2UI harness 
 """
 
 import argparse
-import json
 import os
 import sys
 
@@ -13,14 +12,10 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from engines.mock_database import get_database
 from engines.mock_nl2sql import get_nl2sql_engine
 from engines.mock_pie import get_pie_engine
 from engines.mock_pea import get_pea_engine
 from ui.templates_dashboard import render_dashboard_a2ui
-from ui.templates_cohort import render_cohort_a2ui
-from ui.templates_interventions import render_interventions_a2ui
-from ui.templates_hitl_approval import render_hitl_approval_a2ui
 
 
 def print_banner(title: str):

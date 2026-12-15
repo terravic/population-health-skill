@@ -7,6 +7,7 @@ Executes S1-S3 multi-stage validation:
 - Emits Surface 4 A2UI payload and handles proxy commit.
 """
 
+import functools
 from typing import Any, Dict, List, Optional
 from engines.mock_pqa import MockPQAEngine, get_pqa_engine
 from engines.mock_database import MockDatabase, get_database
@@ -99,6 +100,10 @@ class MockPEAEngine:
             "recommended_action": "APPROVE"
         }
 
+        if not s2_proxies:
+            raise ValueError("No cataloged proxy candidates matched intake results.")
+
+        desc_by_name = {c["name"]: c.get("description", "") for c in intake_res["candidates"]}
         p1 = s2_proxies[0]
         p2 = s2_proxies[1] if len(s2_proxies) > 1 else s2_proxies[0]
 
@@ -110,8 +115,10 @@ class MockPEAEngine:
             proxy_2_name=p2["name"],
             proxy_2_corr=p2["correlation_r"],
             proxy_2_stability=p2["time_stability"],
-            r2_gain=11.4,
-            silhouette_score=0.72
+            r2_gain=s2_results["combined_r2_gain_pct"],
+            silhouette_score=s1_results["silhouette_score"],
+            proxy_1_desc=desc_by_name.get(p1["name"]),
+            proxy_2_desc=desc_by_name.get(p2["name"]),
         )
 
         return {
@@ -157,12 +164,7 @@ class MockPEAEngine:
         }
 
 
-# Singleton instance
-_PEA_INSTANCE: Optional[MockPEAEngine] = None
-
+@functools.lru_cache(maxsize=1)
 def get_pea_engine() -> MockPEAEngine:
     """Returns or creates the shared MockPEAEngine instance."""
-    global _PEA_INSTANCE
-    if _PEA_INSTANCE is None:
-        _PEA_INSTANCE = MockPEAEngine()
-    return _PEA_INSTANCE
+    return MockPEAEngine()

@@ -4,9 +4,10 @@ Translates natural language questions into safe SQL against V_combined,
 executes queries in SQLite, and computes delta percentages against baseline statistics.
 """
 
+import functools
 import re
 from typing import Any, Dict, List, Optional, Tuple
-from engines.mock_database import MockDatabase, get_database
+from engines.mock_database import MockDatabase, get_database, normalize_state
 from ui.a2ui_catalog import format_a2ui_payload
 from ui.templates_cohort import get_cohort_comparison_surface
 
@@ -29,16 +30,69 @@ FULL_STATE_NAMES: Dict[str, str] = {
 }
 
 ALL_STATE_CODES: Tuple[str, ...] = tuple(FULL_STATE_NAMES.values())
-AMBIGUOUS_LOWERCASE_CODES = {"oh", "co"}
+AMBIGUOUS_LOWERCASE_CODES = frozenset({"oh", "co"})
+
+_FULL_STATE_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = tuple(
+    (re.compile(r"\b" + re.escape(name) + r"\b"), code)
+    for name, code in FULL_STATE_NAMES.items()
+)
+_UPPER_CODE_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = tuple(
+    (re.compile(r"\b" + code + r"\b"), code) for code in ALL_STATE_CODES
+)
+_PREP_CODE_RE = re.compile(
+    r"\b(?:in|from|for|state)\s+(" + "|".join(c.lower() for c in ALL_STATE_CODES) + r")\b"
+)
+_LOWER_CODE_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = tuple(
+    (re.compile(r"\b" + code.lower() + r"\b"), code)
+    for code in ALL_STATE_CODES
+    if code.lower() not in AMBIGUOUS_LOWERCASE_CODES
+)
+_AGE_RANGE_RE = re.compile(r"(?:age|aged|ages)\s*(?:between\s*)?(\d{1,2})\s*(?:-|to|and)\s*(\d{1,2})")
+_POLLUTION_KEYWORDS = ("pollution", "hot spot", "hotspot", "high risk", "unpriced", "aqi")
 
 
-def _normalize_state_param(state: Optional[str]) -> Optional[str]:
-    if not isinstance(state, str):
-        return None
-    cleaned = state.strip().upper()
-    if not cleaned or cleaned == "ALL":
-        return None
-    return cleaned
+def _extract_state(raw_query: str, lower_query: str) -> Optional[str]:
+    # Pass 1: Match full state names case-insensitively first (avoids "Oh, ... Vermont" -> OH)
+    for pattern, code in _FULL_STATE_PATTERNS:
+        if pattern.search(lower_query):
+            return code
+
+    # Pass 2: Match exact uppercase 2-letter state codes on original query text
+    for pattern, code in _UPPER_CODE_PATTERNS:
+        if pattern.search(raw_query):
+            return code
+
+    # Pass 3: Match lowercase 2-letter codes when preceded by location context or unambiguous
+    prep_match = _PREP_CODE_RE.search(lower_query)
+    if prep_match:
+        return prep_match.group(1).upper()
+
+    for pattern, code in _LOWER_CODE_PATTERNS:
+        if pattern.search(lower_query):
+            return code
+
+    return None
+
+
+def _extract_age_range(lower_query: str) -> Tuple[Optional[int], Optional[int]]:
+    age_match = _AGE_RANGE_RE.search(lower_query)
+    if age_match:
+        return int(age_match.group(1)), int(age_match.group(2))
+    if "40-50" in lower_query or "40 to 50" in lower_query or "forties" in lower_query:
+        return 40, 50
+    if "65+" in lower_query or "over 65" in lower_query or "senior" in lower_query:
+        return 65, 85
+    return None, None
+
+
+def _extract_condition(lower_query: str) -> Optional[str]:
+    if "copd" in lower_query or "respiratory" in lower_query:
+        return "copd"
+    if "diabetes" in lower_query:
+        return "diabetes"
+    if "hypertension" in lower_query or "blood pressure" in lower_query:
+        return "hypertension"
+    return None
 
 
 class MockNL2SQLEngine:
@@ -50,113 +104,35 @@ class MockNL2SQLEngine:
     def parse_intent_to_cohort_params(self, natural_language_query: str) -> Dict[str, Any]:
         """Extracts cohort filters (state, age range, condition, risk) from natural language."""
         q = natural_language_query.lower()
-        params: Dict[str, Any] = {
-            "state": None,
-            "age_min": None,
-            "age_max": None,
-            "condition": None,
-            "high_pollution_only": False
-        }
-
-        # Pass 1: Match full state names case-insensitively first (avoids "Oh, ... Vermont" -> OH)
-        for name, code in FULL_STATE_NAMES.items():
-            if re.search(r"\b" + re.escape(name) + r"\b", q):
-                params["state"] = code
-                break
-
-        # Pass 2: Match exact uppercase 2-letter state codes on original query text
-        if not params["state"]:
-            for code in ALL_STATE_CODES:
-                if re.search(r"\b" + code + r"\b", natural_language_query):
-                    params["state"] = code
-                    break
-
-        # Pass 3: Match lowercase 2-letter codes when unambiguous or preceded by location context
-        if not params["state"]:
-            prep_match = re.search(
-                r"\b(?:in|from|for|state)\s+(" + "|".join(c.lower() for c in ALL_STATE_CODES) + r")\b",
-                q,
-            )
-            if prep_match:
-                params["state"] = prep_match.group(1).upper()
-            else:
-                for code in ALL_STATE_CODES:
-                    lc = code.lower()
-                    if lc in AMBIGUOUS_LOWERCASE_CODES:
-                        continue
-                    if re.search(r"\b" + lc + r"\b", q):
-                        params["state"] = code
-                        break
-
-        # Age range extraction
-        age_match = re.search(r"(?:age|aged|ages)\s*(?:between\s*)?(\d{1,2})\s*(?:-|to|and)\s*(\d{1,2})", q)
-        if age_match:
-            params["age_min"] = int(age_match.group(1))
-            params["age_max"] = int(age_match.group(2))
-        elif "40-50" in q or "40 to 50" in q or "forties" in q:
-            params["age_min"] = 40
-            params["age_max"] = 50
-        elif "65+" in q or "over 65" in q or "senior" in q:
-            params["age_min"] = 65
-            params["age_max"] = 85
-
-        # Condition extraction
-        if "copd" in q or "respiratory" in q:
-            params["condition"] = "copd"
-        elif "diabetes" in q:
-            params["condition"] = "diabetes"
-        elif "hypertension" in q or "blood pressure" in q:
-            params["condition"] = "hypertension"
-
-        # Pollution / hot spot flag
-        if any(w in q for w in ["pollution", "hot spot", "hotspot", "high risk", "unpriced", "aqi"]):
-            params["high_pollution_only"] = True
+        state = _extract_state(natural_language_query, q)
+        age_min, age_max = _extract_age_range(q)
+        condition = _extract_condition(q)
+        high_pollution_only = any(w in q for w in _POLLUTION_KEYWORDS)
 
         # Default fallback for demo only when neither state nor age was detected
-        if not params["state"] and params["age_min"] is None:
-            params["state"] = "FL"
-            params["age_min"] = 40
-            params["age_max"] = 50
+        if not state and age_min is None:
+            state = "FL"
+            age_min = 40
+            age_max = 50
 
-        return params
+        return {
+            "state": state,
+            "age_min": age_min,
+            "age_max": age_max,
+            "condition": condition,
+            "high_pollution_only": high_pollution_only,
+        }
 
     def build_sql_query(self, params: Dict[str, Any]) -> Tuple[str, List[Any]]:
         """Constructs parameterized SQL against V_combined."""
-        where_clauses = []
-        sql_params: List[Any] = []
-
-        norm_state = _normalize_state_param(params.get("state"))
-        if norm_state:
-            where_clauses.append("UPPER(state) = ?")
-            sql_params.append(norm_state)
-
-        if params.get("age_min") is not None:
-            where_clauses.append("age >= ?")
-            sql_params.append(params["age_min"])
-
-        if params.get("age_max") is not None:
-            where_clauses.append("age <= ?")
-            sql_params.append(params["age_max"])
-
-        if params.get("condition"):
-            where_clauses.append("LOWER(chronic_conditions) LIKE ?")
-            sql_params.append(f"%{str(params['condition']).strip().lower()}%")
-
-        if params.get("high_pollution_only"):
-            where_clauses.append("composite_environmental_risk >= ?")
-            sql_params.append(0.70)
-
-        where_stmt = " AND ".join(where_clauses) if where_clauses else "1=1"
-        sql = f"""
-            SELECT 
-                member_id, age, gender, state, zip, chronic_conditions,
-                hcc_score, total_cost, aqi_pm25, pollen_upi,
-                composite_environmental_risk, hcc_inefficiency_score
-            FROM V_combined
-            WHERE {where_stmt}
-            ORDER BY total_cost DESC;
-        """
-        return sql, sql_params
+        return self.db.build_cohort_query(
+            state=params.get("state"),
+            age_min=params.get("age_min"),
+            age_max=params.get("age_max"),
+            condition=params.get("condition"),
+            min_risk=0.70 if params.get("high_pollution_only") else None,
+            order_by="total_cost DESC",
+        )
 
     def resolve_cohort(
         self,
@@ -168,34 +144,29 @@ class MockNL2SQLEngine:
         """Resolves cohort, executes SQL, computes deltas, and formats Surface 2 A2UI payload."""
         if isinstance(query_or_params, str):
             params = self.parse_intent_to_cohort_params(query_or_params)
+            resolved_state = normalize_state(state) if state is not None else normalize_state(params.get("state"))
+            if age_min is not None:
+                params["age_min"] = age_min
+            if age_max is not None:
+                params["age_max"] = age_max
+            params["state"] = resolved_state
         else:
             params = {
-                "state": _normalize_state_param(state) or "FL",
+                "state": normalize_state(state) if state is not None else "FL",
                 "age_min": age_min if age_min is not None else 40,
                 "age_max": age_max if age_max is not None else 50,
                 "condition": None,
-                "high_pollution_only": False
+                "high_pollution_only": False,
             }
-
-        # Override with explicit kwargs if passed
-        if state is not None:
-            params["state"] = _normalize_state_param(state)
-        else:
-            params["state"] = _normalize_state_param(params.get("state"))
-        if age_min is not None:
-            params["age_min"] = age_min
-        if age_max is not None:
-            params["age_max"] = age_max
 
         sql, sql_params = self.build_sql_query(params)
         records, _, values_array = self.db.execute_query(sql, tuple(sql_params))
-
-        summary = self.db.get_cohort_summary(
+        summary = self.db.summarize_cohort_records(
+            records,
+            values_array,
             state=params.get("state"),
             age_min=params.get("age_min"),
             age_max=params.get("age_max"),
-            condition=params.get("condition"),
-            min_risk=0.70 if params.get("high_pollution_only") else None,
         )
 
         st = params.get("state") or "ALL"
@@ -209,7 +180,9 @@ class MockNL2SQLEngine:
             age_label = "All Ages"
 
         title = f"{st} Cohort ({age_label})"
-        top_zips = summary.get("top_zips") or (self.db.get_top_zips_for_state(st, limit=2) if st != "ALL" else [])
+        top_zips = summary.get("top_zips")
+        if not top_zips and st != "ALL":
+            top_zips = self.db.get_top_zips_for_state(st, limit=2)
         zips_str = ", ".join(top_zips) if top_zips else "All ZIPs"
 
         a2ui_messages = get_cohort_comparison_surface(
@@ -240,12 +213,7 @@ class MockNL2SQLEngine:
         }
 
 
-# Singleton instance
-_NL2SQL_INSTANCE: Optional[MockNL2SQLEngine] = None
-
+@functools.lru_cache(maxsize=1)
 def get_nl2sql_engine() -> MockNL2SQLEngine:
     """Returns or creates the shared MockNL2SQLEngine instance."""
-    global _NL2SQL_INSTANCE
-    if _NL2SQL_INSTANCE is None:
-        _NL2SQL_INSTANCE = MockNL2SQLEngine()
-    return _NL2SQL_INSTANCE
+    return MockNL2SQLEngine()

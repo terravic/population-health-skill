@@ -5,11 +5,24 @@ performs deterministic fact-checking against SQL execution outputs,
 and produces automated evaluation scorecards (AutoRater v2).
 """
 
+import functools
 import math
-from typing import Any, Dict, List, Optional
-from engines.mock_database import MockDatabase, get_database
+from typing import Any, Dict, Optional
+from engines.mock_database import DEFAULT_BASELINE_STATS, MockDatabase, get_database
 from ui.a2ui_catalog import format_a2ui_payload
 from ui.templates_interventions import get_actionable_interventions_surface
+
+
+def _values_match(cited: Any, expected: Any, tol: float = 0.01) -> bool:
+    """Returns True if both values are finite non-bool numbers within tolerance."""
+    if expected is None or isinstance(cited, bool) or isinstance(expected, bool):
+        return False
+    try:
+        cited_f = float(cited)
+        expected_f = float(expected)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(cited_f) and math.isfinite(expected_f) and abs(cited_f - expected_f) <= tol
 
 
 class MockPIEEngine:
@@ -22,19 +35,20 @@ class MockPIEEngine:
         self,
         cohort_summary: Optional[Dict[str, Any]] = None,
         cohort_id: Optional[str] = None,
-        state: str = "FL",
+        state: Optional[str] = None,
         age_min: Optional[int] = 40,
         age_max: Optional[int] = 50,
         target_loading: Optional[float] = None
     ) -> Dict[str, Any]:
         """Generates dual-persona interventions, runs fact-checking, and emits Surface 3 A2UI payload."""
-        norm_state = (state or (cohort_summary or {}).get("state") or "FL").strip().upper()
+        raw_state = state if (isinstance(state, str) and state.strip()) else (cohort_summary or {}).get("state")
+        norm_state = raw_state.strip().upper() if isinstance(raw_state, str) and raw_state.strip() else "FL"
         if cohort_summary is None:
             cohort_summary = self.db.get_cohort_summary(state=norm_state, age_min=age_min, age_max=age_max)
 
         cohort_n = int(cohort_summary.get("cohort_n", 0))
         median_cost = float(cohort_summary.get("median_cost", 0.0))
-        baseline_cost = float(cohort_summary.get("baseline_cost", 9080.0))
+        baseline_cost = float(cohort_summary.get("baseline_cost", DEFAULT_BASELINE_STATS["total_cost"]))
         unpriced_diff = round(max(0.0, median_cost - baseline_cost), 2)
         loading_amount = float(target_loading) if target_loading is not None else unpriced_diff
 
@@ -45,7 +59,8 @@ class MockPIEEngine:
         if not target_zips and norm_state != "ALL":
             target_zips = self.db.get_top_zips_for_state(norm_state, limit=2)
 
-        age_suffix = f"{age_min}_{age_max}" if (age_min is not None and age_max is not None) else "ALL"
+        has_age_bounds = age_min is not None and age_max is not None
+        age_suffix = f"{age_min}_{age_max}" if has_age_bounds else "ALL"
         resolved_cohort_id = cohort_id or f"{norm_state}_{age_suffix}"
 
         # Persona 1: Pricing / Underwriting Recommendations
@@ -80,17 +95,18 @@ class MockPIEEngine:
             "unpriced_loading": loading_amount
         }
         fact_check_result = self.verify_facts(cited_figures, cohort_summary)
+        fact_check_passed = fact_check_result["status"] == "PASS"
 
         # AutoRater v2 Scorecard
         autorater_scores = {
-            "grounding": 5.0 if fact_check_result["status"] == "PASS" else 2.0,
+            "grounding": 5.0 if fact_check_passed else 2.0,
             "clinical_safety": 5.0,
             "actionability": 5.0,
             "tcpa_cms_compliance": "PASS",
-            "overall_rating": "5.0 / 5.0 (Optimal)" if fact_check_result["status"] == "PASS" else "Review Required (Fact-Check Mismatch)"
+            "overall_rating": "5.0 / 5.0 (Optimal)" if fact_check_passed else "Review Required (Fact-Check Mismatch)"
         }
 
-        age_label = f"Age {age_min}-{age_max}" if (age_min is not None and age_max is not None) else "All Ages"
+        age_label = f"Age {age_min}-{age_max}" if has_age_bounds else "All Ages"
         cohort_title = f"{norm_state} High-Risk Corridor ({age_label})"
         a2ui_messages = get_actionable_interventions_surface(
             cohort_title=cohort_title,
@@ -112,7 +128,7 @@ class MockPIEEngine:
         return {
             "cohort_id": resolved_cohort_id,
             "state": norm_state,
-            "age_range": f"{age_min}-{age_max}" if (age_min is not None and age_max is not None) else "ALL",
+            "age_range": f"{age_min}-{age_max}" if has_age_bounds else "ALL",
             "pricing_intervention": pricing_rec,
             "clinical_intervention": clinical_rec,
             "fact_checking": fact_check_result,
@@ -141,15 +157,7 @@ class MockPIEEngine:
 
         for key, val in cited_figures.items():
             ref = expected.get(key)
-            verified = False
-            if ref is not None and not isinstance(val, bool) and not isinstance(ref, bool):
-                try:
-                    val_f = float(val)
-                    ref_f = float(ref)
-                    verified = math.isfinite(val_f) and math.isfinite(ref_f) and abs(val_f - ref_f) <= 0.01
-                except (TypeError, ValueError):
-                    verified = False
-
+            verified = _values_match(val, ref)
             details.append({
                 "claim_key": key,
                 "cited_value": val,
@@ -172,12 +180,7 @@ class MockPIEEngine:
         }
 
 
-# Singleton instance
-_PIE_INSTANCE: Optional[MockPIEEngine] = None
-
+@functools.lru_cache(maxsize=1)
 def get_pie_engine() -> MockPIEEngine:
     """Returns or creates the shared MockPIEEngine instance."""
-    global _PIE_INSTANCE
-    if _PIE_INSTANCE is None:
-        _PIE_INSTANCE = MockPIEEngine()
-    return _PIE_INSTANCE
+    return MockPIEEngine()

@@ -17,14 +17,13 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from engines.mock_database import MockDatabase, get_database
-from engines.mock_pie import MockPIEEngine
+from engines.mock_database import DEFAULT_BASELINE_STATS, MockDatabase, get_database
 
 
 def _safe_json_for_script(obj: Any) -> str:
     """Serializes JSON safely for embedding inside an HTML <script> tag."""
     return (
-        json.dumps(obj, separators=(",", ":"))
+        json.dumps(obj, separators=(",", ":"), allow_nan=False)
         .replace("&", "\\u0026")
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
@@ -36,35 +35,28 @@ def _safe_json_for_script(obj: Any) -> str:
 def get_image_base64(rel_path: str, base_dir: str = BASE_DIR) -> str:
     """Reads an image file and returns a base64 data URI."""
     full_path = os.path.join(base_dir, rel_path)
-    if os.path.isfile(full_path):
+    try:
         with open(full_path, "rb") as f:
             encoded = base64.b64encode(f.read()).decode("utf-8")
             return f"data:image/png;base64,{encoded}"
-    return ""
+    except (FileNotFoundError, IsADirectoryError):
+        return ""
 
 
-def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = None) -> str:
-    """
-    Generates an interactive HTML/CSS/JS document that renders inside Gemini Enterprise
-    Canvas, A2UI preview panes, and any modern web browser.
-    """
-    db = db if db is not None else get_database()
+def _collect_canvas_context(base_dir: str, db: MockDatabase) -> dict:
+    """Gathers database metrics, embedded datasets, and base64 map assets for Canvas rendering."""
     baseline = db.get_baseline_stats_dict()
-    base_cost = float(baseline.get("total_cost", 9080.0))
-    base_hcc = float(baseline.get("hcc_score", 1.10))
-    base_copd = float(baseline.get("copd_prevalence", 0.082))
-    base_risk = float(baseline.get("composite_risk", 0.42))
+    base_cost = float(baseline.get("total_cost", DEFAULT_BASELINE_STATS["total_cost"]))
+    base_hcc = float(baseline.get("hcc_score", DEFAULT_BASELINE_STATS["hcc_score"]))
+    base_copd = float(baseline.get("copd_prevalence", DEFAULT_BASELINE_STATS["copd_prevalence"]))
+    base_risk = float(baseline.get("composite_risk", DEFAULT_BASELINE_STATS["composite_risk"]))
 
     state_aggs = db.get_state_aggregates()
     state_agg_map = {r["state"]: r for r in state_aggs}
     all_summary = db.get_cohort_summary(state=None, age_min=None, age_max=None)
     total_lives = int(all_summary["cohort_n"])
-    active_states_count = len(state_aggs)
 
     fl_summary = db.get_cohort_summary(state="FL", age_min=40, age_max=50)
-    pie = MockPIEEngine(db=db)
-    fl_intv = pie.generate_interventions(cohort_summary=fl_summary, state="FL", age_min=40, age_max=50)
-
     compact_members = db.get_compact_members()
     monthly_trends_by_state = {
         st: db.get_longitudinal_monthly_trends(st)
@@ -72,17 +64,8 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
     }
     age_gradients_base = db.get_age_gradient_data(None)
 
-    fl_agg = state_agg_map.get("FL", {"mean_risk": 0.88, "mean_aqi": 135.5, "unpriced_gap": 1715.62})
-    ca_agg = state_agg_map.get("CA", {"mean_risk": 0.82, "mean_aqi": 132.1, "unpriced_gap": 0.0})
-    tx_agg = state_agg_map.get("TX", {"mean_risk": 0.83, "mean_aqi": 114.1, "unpriced_gap": 0.0})
-
-    fl_zips_str = html_lib.escape(", ".join(fl_summary.get("top_zips") or ["33010", "33142"]))
     fl_loading = float(fl_summary["unpriced_liability"])
-    fl_margin_str = html_lib.escape(fl_intv["pricing_intervention"]["margin_protection"])
-
-    # Pre-encode local images as Base64 data URIs so Canvas has zero local file path dependency
-    map_base64 = get_image_base64("assets/us_risk_heatmap.png", base_dir)
-    hotspots_base64 = get_image_base64("assets/regional_hotspots.png", base_dir)
+    margin_m = round((fl_loading * max(0, int(fl_summary["cohort_n"]))) / 1_000_000, 2)
 
     data_payload_json = _safe_json_for_script({
         "baseline": {
@@ -90,7 +73,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
             "hcc_score": base_hcc,
             "copd_prevalence": base_copd,
             "composite_risk": base_risk,
-            "aqi_pm25": float(baseline.get("aqi_pm25", 52.5)),
+            "aqi_pm25": float(baseline.get("aqi_pm25", DEFAULT_BASELINE_STATS["aqi_pm25"])),
         },
         "total_lives": total_lives,
         "members": compact_members,
@@ -107,6 +90,53 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
             "base_costs": age_gradients_base["baseline_costs"],
         },
     })
+
+    return {
+        "base_cost": base_cost,
+        "base_hcc": base_hcc,
+        "base_copd": base_copd,
+        "base_risk": base_risk,
+        "total_lives": total_lives,
+        "active_states_count": len(state_aggs),
+        "all_summary": all_summary,
+        "fl_summary": fl_summary,
+        "fl_agg": state_agg_map.get("FL", {"mean_risk": 0.88, "mean_aqi": 135.5, "median_cost": 10796.0}),
+        "ca_agg": state_agg_map.get("CA", {"mean_risk": 0.82, "mean_aqi": 132.1, "median_cost": 8920.0}),
+        "tx_agg": state_agg_map.get("TX", {"mean_risk": 0.83, "mean_aqi": 114.1, "median_cost": 8783.0}),
+        "fl_zips_str": html_lib.escape(", ".join(fl_summary.get("top_zips") or ["33010", "33142"])),
+        "fl_loading": fl_loading,
+        "fl_margin_str": html_lib.escape(f"${margin_m:.2f}M"),
+        # Pre-encode local images as Base64 data URIs so Canvas has zero local file path dependency
+        "map_base64": get_image_base64("assets/us_risk_heatmap.png", base_dir),
+        "hotspots_base64": get_image_base64("assets/regional_hotspots.png", base_dir),
+        "data_payload_json": data_payload_json,
+    }
+
+
+def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = None) -> str:
+    """
+    Generates an interactive HTML/CSS/JS document that renders inside Gemini Enterprise
+    Canvas, A2UI preview panes, and any modern web browser.
+    """
+    db = db if db is not None else get_database()
+    ctx = _collect_canvas_context(base_dir, db)
+    base_cost = ctx["base_cost"]
+    base_hcc = ctx["base_hcc"]
+    base_copd = ctx["base_copd"]
+    base_risk = ctx["base_risk"]
+    total_lives = ctx["total_lives"]
+    active_states_count = ctx["active_states_count"]
+    all_summary = ctx["all_summary"]
+    fl_summary = ctx["fl_summary"]
+    fl_agg = ctx["fl_agg"]
+    ca_agg = ctx["ca_agg"]
+    tx_agg = ctx["tx_agg"]
+    fl_zips_str = ctx["fl_zips_str"]
+    fl_loading = ctx["fl_loading"]
+    fl_margin_str = ctx["fl_margin_str"]
+    map_base64 = ctx["map_base64"]
+    hotspots_base64 = ctx["hotspots_base64"]
+    data_payload_json = ctx["data_payload_json"]
 
     html = f"""<!DOCTYPE html>
 <html lang="en" class="light">
@@ -899,17 +929,34 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
     // Embedded Data Model (HTML-script-safe JSON)
     const DATA_STORE = {data_payload_json};
 
+    // Compact member tuple layout produced by MockDatabase.get_compact_members()
+    const COL_STATE = 0, COL_AGE = 1, COL_COND = 2, COL_COST = 3;
+    const COL_HCC = 4, COL_RISK = 5, COL_AQI = 6, COL_ZIP = 7;
+    const COND_COPD = 1, COND_DIABETES = 2;
+    const STATE_TO_IDX = Object.fromEntries(DATA_STORE.members.states.map((st, idx) => [st, idx]));
+    const RISK_PRESET_MAP = {{ high: 'HIGH', low: 'LOW' }};
+
     let currentTab = 'dashboard';
     let isDarkMode = false;
     let chartLongitudinalInstance = null;
     let chartStatesBarInstance = null;
     let chartAgeGradientInstance = null;
 
-    function computeMedian(values) {{
+    function computeMedianInPlace(values) {{
       if (!values.length) return 0;
-      const sorted = values.slice().sort((a, b) => a - b);
-      const mid = Math.floor(sorted.length / 2);
-      return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+      values.sort((a, b) => a - b);
+      const mid = Math.floor(values.length / 2);
+      return values.length % 2 === 0 ? (values[mid - 1] + values[mid]) / 2 : values[mid];
+    }}
+
+    function fmtSignedDelta(pct) {{
+      return `${{pct >= 0 ? '+' : ''}}${{pct.toFixed(1)}}%`;
+    }}
+
+    function barColorForCost(cost, baseCost) {{
+      if (cost > 10500) return '#ef4444';
+      if (cost > baseCost) return '#f97316';
+      return '#10b981';
     }}
 
     function matchesAgeBracket(age, ageFilter) {{
@@ -923,9 +970,9 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
 
     function matchesCondition(condMask, condFilter) {{
       if (condFilter === 'ALL') return true;
-      if (condFilter === 'COPD') return (condMask & 1) !== 0;
-      if (condFilter === 'Diabetes') return (condMask & 2) !== 0;
-      if (condFilter === 'Both') return (condMask & 3) === 3;
+      if (condFilter === 'COPD') return (condMask & COND_COPD) !== 0;
+      if (condFilter === 'Diabetes') return (condMask & COND_DIABETES) !== 0;
+      if (condFilter === 'Both') return (condMask & (COND_COPD | COND_DIABETES)) === (COND_COPD | COND_DIABETES);
       return true;
     }}
 
@@ -938,14 +985,13 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
     }}
 
     function filterMemberRows(state, ageFilter, condFilter, riskFilter) {{
-      const states = DATA_STORE.members.states;
-      const targetStateIdx = state === 'ALL' ? -1 : states.indexOf(state);
-      if (state !== 'ALL' && targetStateIdx === -1) return [];
+      const targetStateIdx = state === 'ALL' ? -1 : (STATE_TO_IDX[state] ?? -2);
+      if (targetStateIdx === -2) return [];
       return DATA_STORE.members.rows.filter(r => {{
-        if (targetStateIdx !== -1 && r[0] !== targetStateIdx) return false;
-        if (!matchesAgeBracket(r[1], ageFilter)) return false;
-        if (!matchesCondition(r[2], condFilter)) return false;
-        if (!matchesRiskTier(r[5], riskFilter)) return false;
+        if (targetStateIdx !== -1 && r[COL_STATE] !== targetStateIdx) return false;
+        if (!matchesAgeBracket(r[COL_AGE], ageFilter)) return false;
+        if (!matchesCondition(r[COL_COND], condFilter)) return false;
+        if (!matchesRiskTier(r[COL_RISK], riskFilter)) return false;
         return true;
       }});
     }}
@@ -958,18 +1004,21 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
           gap: 0, costDeltaPct: 0, hccDeltaPct: 0, copdDeltaPct: 0, riskDeltaPct: 0, topZips: []
         }};
       }}
-      const costs = rows.map(r => r[3]);
+      const costs = new Array(rows.length);
       let hccSum = 0, riskSum = 0, aqiSum = 0, copdCnt = 0;
       const zipFreq = {{}};
-      for (const r of rows) {{
-        hccSum += r[4];
-        riskSum += r[5];
-        aqiSum += r[6];
-        if ((r[2] & 1) !== 0) copdCnt += 1;
-        if (r[7]) zipFreq[r[7]] = (zipFreq[r[7]] || 0) + 1;
+      for (let i = 0; i < rows.length; i++) {{
+        const r = rows[i];
+        costs[i] = r[COL_COST];
+        hccSum += r[COL_HCC];
+        riskSum += r[COL_RISK];
+        aqiSum += r[COL_AQI];
+        if ((r[COL_COND] & COND_COPD) !== 0) copdCnt += 1;
+        const z = r[COL_ZIP];
+        if (z) zipFreq[z] = (zipFreq[z] || 0) + 1;
       }}
       const n = rows.length;
-      const medianCost = computeMedian(costs);
+      const medianCost = computeMedianInPlace(costs);
       const meanHcc = hccSum / n;
       const copdRate = copdCnt / n;
       const meanRisk = riskSum / n;
@@ -987,40 +1036,44 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
       }};
     }}
 
-    // Theme Toggle Function
+    function refreshChartTheme() {{
+      const textColor = isDarkMode ? '#cbd5e1' : '#475569';
+      const gridColor = isDarkMode ? '#1e293b' : '#f1f5f9';
+      [chartLongitudinalInstance, chartStatesBarInstance, chartAgeGradientInstance].forEach(chart => {{
+        if (!chart || !chart.options) return;
+        if (chart.options.plugins && chart.options.plugins.legend && chart.options.plugins.legend.labels) {{
+          chart.options.plugins.legend.labels.color = textColor;
+        }}
+        if (chart.options.scales) {{
+          Object.entries(chart.options.scales).forEach(([axisId, scale]) => {{
+            if (scale.ticks && axisId !== 'y1') scale.ticks.color = textColor;
+            if (scale.grid && scale.grid.display !== false) scale.grid.color = gridColor;
+          }});
+        }}
+        chart.update('none');
+      }});
+    }}
+
     function toggleTheme() {{
       isDarkMode = !isDarkMode;
       const htmlEl = document.documentElement;
       const iconEl = document.getElementById('theme-icon');
-      if (isDarkMode) {{
-        htmlEl.classList.remove('light');
-        htmlEl.classList.add('dark');
-        iconEl.innerText = '☀️ Light';
-      }} else {{
-        htmlEl.classList.remove('dark');
-        htmlEl.classList.add('light');
-        iconEl.innerText = '🌙 Dark';
-      }}
+      htmlEl.classList.toggle('dark', isDarkMode);
+      htmlEl.classList.toggle('light', !isDarkMode);
+      iconEl.innerText = isDarkMode ? '☀️ Light' : '🌙 Dark';
       if (currentTab === 'analytics') {{
-        renderCharts();
+        refreshChartTheme();
       }}
     }}
 
-    // Tab Switching Function
     function switchTab(tabName) {{
       currentTab = tabName;
       const surfaces = ['dashboard', 'analytics', 'cohort', 'interventions', 'hitl'];
       surfaces.forEach(s => {{
         const el = document.getElementById('surface-' + s);
         const btn = document.getElementById('btn-' + s);
-        if (el) {{
-          if (s === tabName) el.classList.remove('hidden');
-          else el.classList.add('hidden');
-        }}
-        if (btn) {{
-          if (s === tabName) btn.classList.add('active');
-          else btn.classList.remove('active');
-        }}
+        if (el) el.classList.toggle('hidden', s !== tabName);
+        if (btn) btn.classList.toggle('active', s === tabName);
       }});
 
       if (tabName === 'analytics') {{
@@ -1029,12 +1082,11 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
     }}
 
     function drilldownCohort(state, ageMin, ageMax) {{
-      const states = DATA_STORE.members.states;
-      const targetIdx = state && state !== 'ALL' ? states.indexOf(state) : -1;
-      const rows = DATA_STORE.members.rows.filter(r => {{
-        if (targetIdx !== -1 && r[0] !== targetIdx) return false;
-        if (ageMin != null && r[1] < ageMin) return false;
-        if (ageMax != null && r[1] > ageMax) return false;
+      const targetIdx = state && state !== 'ALL' ? (STATE_TO_IDX[state] ?? -2) : -1;
+      const rows = targetIdx === -2 ? [] : DATA_STORE.members.rows.filter(r => {{
+        if (targetIdx !== -1 && r[COL_STATE] !== targetIdx) return false;
+        if (ageMin != null && r[COL_AGE] < ageMin) return false;
+        if (ageMax != null && r[COL_AGE] > ageMax) return false;
         return true;
       }});
       const s = summarizeRows(rows);
@@ -1048,13 +1100,13 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
       document.getElementById('deepdive-subtitle').textContent = `Non-Clinical Risk Divergence across top ZIPs (${{zipsStr}})`;
 
       document.getElementById('dd-cost-val').textContent = '$' + Math.round(s.medianCost).toLocaleString();
-      document.getElementById('dd-cost-sub').textContent = `Baseline: $${{Math.round(base.total_cost).toLocaleString()}} | Δ ${{s.costDeltaPct >= 0 ? '+' : ''}}${{s.costDeltaPct.toFixed(1)}}%`;
+      document.getElementById('dd-cost-sub').textContent = `Baseline: $${{Math.round(base.total_cost).toLocaleString()}} | Δ ${{fmtSignedDelta(s.costDeltaPct)}}`;
       document.getElementById('dd-hcc-val').textContent = s.meanHcc.toFixed(2);
-      document.getElementById('dd-hcc-sub').textContent = `Baseline: ${{base.hcc_score.toFixed(2)}} | Δ ${{s.hccDeltaPct >= 0 ? '+' : ''}}${{s.hccDeltaPct.toFixed(1)}}%`;
+      document.getElementById('dd-hcc-sub').textContent = `Baseline: ${{base.hcc_score.toFixed(2)}} | Δ ${{fmtSignedDelta(s.hccDeltaPct)}}`;
       document.getElementById('dd-copd-val').textContent = (s.copdRate * 100).toFixed(1) + '%';
-      document.getElementById('dd-copd-sub').textContent = `Baseline: ${{(base.copd_prevalence * 100).toFixed(1)}}% | Δ ${{s.copdDeltaPct >= 0 ? '+' : ''}}${{s.copdDeltaPct.toFixed(1)}}%`;
+      document.getElementById('dd-copd-sub').textContent = `Baseline: ${{(base.copd_prevalence * 100).toFixed(1)}}% | Δ ${{fmtSignedDelta(s.copdDeltaPct)}}`;
       document.getElementById('dd-env-val').textContent = s.meanRisk.toFixed(2);
-      document.getElementById('dd-env-sub').textContent = `Ref Benchmark: ${{base.composite_risk.toFixed(2)}} | Δ ${{s.riskDeltaPct >= 0 ? '+' : ''}}${{s.riskDeltaPct.toFixed(1)}}%`;
+      document.getElementById('dd-env-sub').textContent = `Ref Benchmark: ${{base.composite_risk.toFixed(2)}} | Δ ${{fmtSignedDelta(s.riskDeltaPct)}}`;
 
       const isParadox = s.costDeltaPct > 0 && s.hccDeltaPct < 0;
       document.getElementById('dd-paradox-heading').textContent = isParadox ? 'Actuarial Paradox Discovered' : 'Cohort Cost vs. Clinical Risk Profile';
@@ -1085,13 +1137,9 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
 
     function applyPreset(state, ageMin, ageMax, cond, risk) {{
       document.getElementById('filter-state').value = state;
-      if (ageMin === 40 && ageMax === 50) {{
-        document.getElementById('filter-age').value = '40-50';
-      }} else {{
-        document.getElementById('filter-age').value = 'ALL';
-      }}
+      document.getElementById('filter-age').value = (ageMin === 40 && ageMax === 50) ? '40-50' : 'ALL';
       document.getElementById('filter-condition').value = cond === 'all' ? 'ALL' : cond;
-      document.getElementById('filter-risk').value = risk === 'high' ? 'HIGH' : (risk === 'low' ? 'LOW' : 'ALL');
+      document.getElementById('filter-risk').value = RISK_PRESET_MAP[risk] || 'ALL';
       updateFilteredAnalytics();
     }}
 
@@ -1135,7 +1183,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
 
       document.getElementById('cohort-hcc-val').textContent = s.meanHcc.toFixed(2);
       document.getElementById('cohort-hcc-delta').textContent = s.n
-        ? `Δ ${{s.hccDeltaPct >= 0 ? '+' : ''}}${{s.hccDeltaPct.toFixed(1)}}% vs ${{base.hcc_score.toFixed(2)}}`
+        ? `Δ ${{fmtSignedDelta(s.hccDeltaPct)}} vs ${{base.hcc_score.toFixed(2)}}`
         : 'No records in slice';
       document.getElementById('cohort-env-val').textContent = s.meanRisk.toFixed(2);
       document.getElementById('cohort-env-delta').textContent = `AQI PM2.5: ${{s.meanAqi.toFixed(1)}}`;
@@ -1148,6 +1196,189 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
       renderCharts(state, age, condition, risk);
     }}
 
+    function renderLongitudinalChart(activeState, textColor, gridColor) {{
+      const ctxLong = document.getElementById('chart-longitudinal');
+      if (!ctxLong) return;
+      const mData = DATA_STORE.monthly_trends_by_state[activeState] || DATA_STORE.monthly_trends_by_state['ALL'];
+      const claimsLabel = `${{activeState === 'ALL' ? 'Reference' : activeState}} Monthly Claims ($)`;
+
+      if (chartLongitudinalInstance) {{
+        chartLongitudinalInstance.data.labels = mData.months;
+        chartLongitudinalInstance.data.datasets[0].label = claimsLabel;
+        chartLongitudinalInstance.data.datasets[0].data = mData.cohort_claims_cost;
+        chartLongitudinalInstance.data.datasets[1].data = mData.cohort_aqi;
+        chartLongitudinalInstance.update();
+        return;
+      }}
+
+      chartLongitudinalInstance = new Chart(ctxLong, {{
+        type: 'line',
+        data: {{
+          labels: mData.months,
+          datasets: [
+            {{
+              label: claimsLabel,
+              data: mData.cohort_claims_cost,
+              borderColor: '#2563eb',
+              backgroundColor: 'rgba(37, 99, 235, 0.1)',
+              borderWidth: 2.5,
+              yAxisID: 'y',
+              fill: true,
+              tension: 0.35
+            }},
+            {{
+              label: 'EPA PM2.5 AQI Exposure',
+              data: mData.cohort_aqi,
+              borderColor: '#ef4444',
+              borderWidth: 2,
+              borderDash: [4, 4],
+              yAxisID: 'y1',
+              tension: 0.35
+            }}
+          ]
+        }},
+        options: {{
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: {{ mode: 'index', intersect: false }},
+          plugins: {{
+            legend: {{ labels: {{ color: textColor, font: {{ size: 10, weight: 'bold' }} }} }}
+          }},
+          scales: {{
+            x: {{ grid: {{ color: gridColor }}, ticks: {{ color: textColor, font: {{ size: 9 }} }} }},
+            y: {{
+              type: 'linear',
+              position: 'left',
+              grid: {{ color: gridColor }},
+              ticks: {{ color: textColor, font: {{ size: 9 }}, callback: v => '$' + v.toLocaleString() }}
+            }},
+            y1: {{
+              type: 'linear',
+              position: 'right',
+              grid: {{ display: false }},
+              ticks: {{ color: '#ef4444', font: {{ size: 9 }} }}
+            }}
+          }}
+        }}
+      }});
+    }}
+
+    function renderStatesBarChart(activeState, activeAge, activeCond, activeRisk, textColor, gridColor, baseCost) {{
+      const ctxStates = document.getElementById('chart-states-bar');
+      if (!ctxStates) return;
+      const sliceForStates = filterMemberRows('ALL', activeAge, activeCond, activeRisk);
+      const costsByIdx = DATA_STORE.members.states.map(() => []);
+      for (let i = 0; i < sliceForStates.length; i++) {{
+        const stIdx = sliceForStates[i][COL_STATE];
+        if (stIdx >= 0) costsByIdx[stIdx].push(sliceForStates[i][COL_COST]);
+      }}
+      const orderedStates = DATA_STORE.state_aggs.states;
+      const barCosts = orderedStates.map(st => {{
+        const idx = STATE_TO_IDX[st];
+        return idx !== undefined ? Math.round(computeMedianInPlace(costsByIdx[idx])) : 0;
+      }});
+      const colors = orderedStates.map((st, i) =>
+        (activeState !== 'ALL' && st !== activeState)
+          ? 'rgba(148, 163, 184, 0.35)'
+          : barColorForCost(barCosts[i], baseCost)
+      );
+
+      if (chartStatesBarInstance) {{
+        chartStatesBarInstance.data.datasets[0].data = barCosts;
+        chartStatesBarInstance.data.datasets[0].backgroundColor = colors;
+        chartStatesBarInstance.update();
+        return;
+      }}
+
+      chartStatesBarInstance = new Chart(ctxStates, {{
+        type: 'bar',
+        data: {{
+          labels: orderedStates,
+          datasets: [{{
+            label: 'Median Claims Cost ($)',
+            data: barCosts,
+            backgroundColor: colors,
+            borderRadius: 6
+          }}]
+        }},
+        options: {{
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {{ legend: {{ display: false }} }},
+          scales: {{
+            x: {{ grid: {{ display: false }}, ticks: {{ color: textColor, font: {{ size: 9, weight: 'bold' }} }} }},
+            y: {{
+              grid: {{ color: gridColor }},
+              ticks: {{ color: textColor, font: {{ size: 9 }}, callback: v => '$' + v.toLocaleString() }}
+            }}
+          }}
+        }}
+      }});
+    }}
+
+    function renderAgeGradientChart(activeState, activeCond, activeRisk, textColor, gridColor) {{
+      const ctxAge = document.getElementById('chart-age-gradient');
+      if (!ctxAge) return;
+      const sliceForAge = filterMemberRows(activeState, 'ALL', activeCond, activeRisk);
+      const ageBuckets = [[], [], [], [], []];
+      for (let i = 0; i < sliceForAge.length; i++) {{
+        const ageVal = sliceForAge[i][COL_AGE];
+        if (ageVal < 18 || ageVal > 120) continue;
+        const binIdx = ageVal <= 29 ? 0 : ageVal <= 39 ? 1 : ageVal <= 50 ? 2 : ageVal <= 64 ? 3 : 4;
+        ageBuckets[binIdx].push(sliceForAge[i][COL_COST]);
+      }}
+      const cohortAgeCosts = ageBuckets.map(vals => Math.round(computeMedianInPlace(vals)));
+      const cohortLabel = `${{activeState === 'ALL' ? 'Filtered' : activeState}} Incurred Claims ($)`;
+
+      if (chartAgeGradientInstance) {{
+        chartAgeGradientInstance.data.datasets[0].label = cohortLabel;
+        chartAgeGradientInstance.data.datasets[0].data = cohortAgeCosts;
+        chartAgeGradientInstance.update();
+        return;
+      }}
+
+      const aBase = DATA_STORE.age_gradients_base;
+      chartAgeGradientInstance = new Chart(ctxAge, {{
+        type: 'line',
+        data: {{
+          labels: aBase.brackets,
+          datasets: [
+            {{
+              label: cohortLabel,
+              data: cohortAgeCosts,
+              borderColor: '#ef4444',
+              backgroundColor: 'rgba(239, 68, 68, 0.1)',
+              borderWidth: 3,
+              tension: 0.3,
+              fill: true
+            }},
+            {{
+              label: 'National Clinical Cost Baseline ($)',
+              data: aBase.base_costs,
+              borderColor: '#94a3b8',
+              borderWidth: 2,
+              borderDash: [5, 5],
+              tension: 0.2
+            }}
+          ]
+        }},
+        options: {{
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {{
+            legend: {{ labels: {{ color: textColor, font: {{ size: 10, weight: 'bold' }} }} }}
+          }},
+          scales: {{
+            x: {{ grid: {{ color: gridColor }}, ticks: {{ color: textColor, font: {{ size: 9, weight: 'bold' }} }} }},
+            y: {{
+              grid: {{ color: gridColor }},
+              ticks: {{ color: textColor, font: {{ size: 9 }}, callback: v => '$' + v.toLocaleString() }}
+            }}
+          }}
+        }}
+      }});
+    }}
+
     function renderCharts(state, age, condition, risk) {{
       const activeState = state || (document.getElementById('filter-state') ? document.getElementById('filter-state').value : 'ALL');
       const activeAge = age || (document.getElementById('filter-age') ? document.getElementById('filter-age').value : 'ALL');
@@ -1158,168 +1389,9 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
       const gridColor = isDarkMode ? '#1e293b' : '#f1f5f9';
       const baseCost = DATA_STORE.baseline.total_cost;
 
-      // 1. Longitudinal Line Chart (updates for selected state)
-      const ctxLong = document.getElementById('chart-longitudinal');
-      if (ctxLong) {{
-        if (chartLongitudinalInstance) chartLongitudinalInstance.destroy();
-        const mData = DATA_STORE.monthly_trends_by_state[activeState] || DATA_STORE.monthly_trends_by_state['ALL'];
-        chartLongitudinalInstance = new Chart(ctxLong, {{
-          type: 'line',
-          data: {{
-            labels: mData.months,
-            datasets: [
-              {{
-                label: `${{activeState === 'ALL' ? 'Reference' : activeState}} Monthly Claims ($)`,
-                data: mData.cohort_claims_cost,
-                borderColor: '#2563eb',
-                backgroundColor: 'rgba(37, 99, 235, 0.1)',
-                borderWidth: 2.5,
-                yAxisID: 'y',
-                fill: true,
-                tension: 0.35
-              }},
-              {{
-                label: 'EPA PM2.5 AQI Exposure',
-                data: mData.cohort_aqi,
-                borderColor: '#ef4444',
-                borderWidth: 2,
-                borderDash: [4, 4],
-                yAxisID: 'y1',
-                tension: 0.35
-              }}
-            ]
-          }},
-          options: {{
-            responsive: true,
-            maintainAspectRatio: false,
-            interaction: {{ mode: 'index', intersect: false }},
-            plugins: {{
-              legend: {{ labels: {{ color: textColor, font: {{ size: 10, weight: 'bold' }} }} }}
-            }},
-            scales: {{
-              x: {{ grid: {{ color: gridColor }}, ticks: {{ color: textColor, font: {{ size: 9 }} }} }},
-              y: {{
-                type: 'linear',
-                position: 'left',
-                grid: {{ color: gridColor }},
-                ticks: {{ color: textColor, font: {{ size: 9 }}, callback: v => '$' + v.toLocaleString() }}
-              }},
-              y1: {{
-                type: 'linear',
-                position: 'right',
-                grid: {{ display: false }},
-                ticks: {{ color: '#ef4444', font: {{ size: 9 }} }}
-              }}
-            }}
-          }}
-        }});
-      }}
-
-      // 2. States Bar Chart (dynamically computed across age/condition/risk filters)
-      const ctxStates = document.getElementById('chart-states-bar');
-      if (ctxStates) {{
-        if (chartStatesBarInstance) chartStatesBarInstance.destroy();
-        const sliceForStates = filterMemberRows('ALL', activeAge, activeCond, activeRisk);
-        const states = DATA_STORE.members.states;
-        const costsByIdx = states.map(() => []);
-        for (const r of sliceForStates) {{
-          if (r[0] >= 0) costsByIdx[r[0]].push(r[3]);
-        }}
-        const orderedStates = DATA_STORE.state_aggs.states;
-        const barCosts = orderedStates.map(st => {{
-          const idx = states.indexOf(st);
-          return idx >= 0 ? Math.round(computeMedian(costsByIdx[idx])) : 0;
-        }});
-        const colors = orderedStates.map((st, i) => {{
-          if (activeState !== 'ALL' && st !== activeState) return 'rgba(148, 163, 184, 0.35)';
-          const c = barCosts[i];
-          return c > 10500 ? '#ef4444' : (c > baseCost ? '#f97316' : '#10b981');
-        }});
-        chartStatesBarInstance = new Chart(ctxStates, {{
-          type: 'bar',
-          data: {{
-            labels: orderedStates,
-            datasets: [{{
-              label: 'Median Claims Cost ($)',
-              data: barCosts,
-              backgroundColor: colors,
-              borderRadius: 6
-            }}]
-          }},
-          options: {{
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: {{
-              legend: {{ display: false }}
-            }},
-            scales: {{
-              x: {{ grid: {{ display: false }}, ticks: {{ color: textColor, font: {{ size: 9, weight: 'bold' }} }} }},
-              y: {{
-                grid: {{ color: gridColor }},
-                ticks: {{ color: textColor, font: {{ size: 9 }}, callback: v => '$' + v.toLocaleString() }}
-              }}
-            }}
-          }}
-        }});
-      }}
-
-      // 3. Age Gradient Paradox Curve (dynamically computed for active state/condition/risk)
-      const ctxAge = document.getElementById('chart-age-gradient');
-      if (ctxAge) {{
-        if (chartAgeGradientInstance) chartAgeGradientInstance.destroy();
-        const ageBins = [
-          {{ label: '18–29', min: 18, max: 29 }},
-          {{ label: '30–39', min: 30, max: 39 }},
-          {{ label: '40–50', min: 40, max: 50 }},
-          {{ label: '51–64', min: 51, max: 64 }},
-          {{ label: '65+', min: 65, max: 120 }}
-        ];
-        const sliceForAge = filterMemberRows(activeState, 'ALL', activeCond, activeRisk);
-        const cohortAgeCosts = ageBins.map(bin => {{
-          const vals = sliceForAge.filter(r => r[1] >= bin.min && r[1] <= bin.max).map(r => r[3]);
-          return Math.round(computeMedian(vals));
-        }});
-        const aBase = DATA_STORE.age_gradients_base;
-        chartAgeGradientInstance = new Chart(ctxAge, {{
-          type: 'line',
-          data: {{
-            labels: aBase.brackets,
-            datasets: [
-              {{
-                label: `${{activeState === 'ALL' ? 'Filtered' : activeState}} Incurred Claims ($)`,
-                data: cohortAgeCosts,
-                borderColor: '#ef4444',
-                backgroundColor: 'rgba(239, 68, 68, 0.1)',
-                borderWidth: 3,
-                tension: 0.3,
-                fill: true
-              }},
-              {{
-                label: 'National Clinical Cost Baseline ($)',
-                data: aBase.base_costs,
-                borderColor: '#94a3b8',
-                borderWidth: 2,
-                borderDash: [5, 5],
-                tension: 0.2
-              }}
-            ]
-          }},
-          options: {{
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: {{
-              legend: {{ labels: {{ color: textColor, font: {{ size: 10, weight: 'bold' }} }} }}
-            }},
-            scales: {{
-              x: {{ grid: {{ color: gridColor }}, ticks: {{ color: textColor, font: {{ size: 9, weight: 'bold' }} }} }},
-              y: {{
-                grid: {{ color: gridColor }},
-                ticks: {{ color: textColor, font: {{ size: 9 }}, callback: v => '$' + v.toLocaleString() }}
-              }}
-            }}
-          }}
-        }});
-      }}
+      renderLongitudinalChart(activeState, textColor, gridColor);
+      renderStatesBarChart(activeState, activeAge, activeCond, activeRisk, textColor, gridColor, baseCost);
+      renderAgeGradientChart(activeState, activeCond, activeRisk, textColor, gridColor);
     }}
 
     function approveAndCommitProxies() {{
@@ -1335,11 +1407,6 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
         noteEl.textContent = 'PDI_AQI_PM25_Proxy & Structural_Transit_Barrier_Proxy approved (standalone Canvas preview)';
       }}
     }}
-
-    // Initial Launch
-    window.addEventListener('DOMContentLoaded', () => {{
-      // Ready
-    }});
   </script>
 </body>
 </html>

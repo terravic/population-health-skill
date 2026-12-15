@@ -19,12 +19,25 @@ np.random.seed(SEED)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 
+FL_HOTSPOT_ZIPS = ("33010", "33142")
+
+TIER_PROXY_RANGES = {
+    "high": ((1.40, 2.05), (0.65, 0.88), (0.72, 0.91)),
+    "med_high": ((1.05, 1.45), (0.45, 0.68), (0.50, 0.72)),
+    "moderate": ((0.80, 1.15), (0.30, 0.52), (0.35, 0.52)),
+    "low": ((0.30, 0.75), (0.10, 0.32), (0.12, 0.30)),
+}
+
+
+def _is_fl_target_cohort(state: str, age: int, zip_code: str) -> bool:
+    return state == "FL" and (40 <= age <= 50) and zip_code in FL_HOTSPOT_ZIPS
+
+
 STATE_CONFIG = {
     "FL": {
         "fips": "12",
         "risk_tier": "high",
         "composite_risk_range": (0.80, 0.95),
-        "target_risk": 0.88,
         "aqi_range": (115.0, 148.0),
         "pollen_range": (4.0, 4.9),
         "transit_barrier_range": (0.65, 0.88),
@@ -35,7 +48,6 @@ STATE_CONFIG = {
         "fips": "06",
         "risk_tier": "high",
         "composite_risk_range": (0.75, 0.92),
-        "target_risk": 0.84,
         "aqi_range": (110.0, 160.0),
         "pollen_range": (3.2, 4.5),
         "transit_barrier_range": (0.60, 0.85),
@@ -46,7 +58,6 @@ STATE_CONFIG = {
         "fips": "48",
         "risk_tier": "high",
         "composite_risk_range": (0.72, 0.89),
-        "target_risk": 0.81,
         "aqi_range": (90.0, 140.0),
         "pollen_range": (3.6, 4.7),
         "transit_barrier_range": (0.55, 0.82),
@@ -57,7 +68,6 @@ STATE_CONFIG = {
         "fips": "39",
         "risk_tier": "high",
         "composite_risk_range": (0.70, 0.85),
-        "target_risk": 0.78,
         "aqi_range": (85.0, 130.0),
         "pollen_range": (3.0, 4.2),
         "transit_barrier_range": (0.50, 0.75),
@@ -68,7 +78,6 @@ STATE_CONFIG = {
         "fips": "13",
         "risk_tier": "med_high",
         "composite_risk_range": (0.60, 0.74),
-        "target_risk": 0.68,
         "aqi_range": (65.0, 95.0),
         "pollen_range": (3.5, 4.6),
         "transit_barrier_range": (0.45, 0.70),
@@ -79,7 +88,6 @@ STATE_CONFIG = {
         "fips": "37",
         "risk_tier": "med_high",
         "composite_risk_range": (0.55, 0.70),
-        "target_risk": 0.64,
         "aqi_range": (55.0, 85.0),
         "pollen_range": (3.4, 4.5),
         "transit_barrier_range": (0.40, 0.65),
@@ -90,7 +98,6 @@ STATE_CONFIG = {
         "fips": "04",
         "risk_tier": "med_high",
         "composite_risk_range": (0.55, 0.68),
-        "target_risk": 0.62,
         "aqi_range": (70.0, 110.0),
         "pollen_range": (2.5, 3.8),
         "transit_barrier_range": (0.40, 0.65),
@@ -101,7 +108,6 @@ STATE_CONFIG = {
         "fips": "26",
         "risk_tier": "med_high",
         "composite_risk_range": (0.50, 0.65),
-        "target_risk": 0.58,
         "aqi_range": (50.0, 80.0),
         "pollen_range": (2.2, 3.5),
         "transit_barrier_range": (0.38, 0.62),
@@ -112,7 +118,6 @@ STATE_CONFIG = {
         "fips": "36",
         "risk_tier": "moderate",
         "composite_risk_range": (0.40, 0.54),
-        "target_risk": 0.48,
         "aqi_range": (40.0, 70.0),
         "pollen_range": (2.0, 3.2),
         "transit_barrier_range": (0.25, 0.50),
@@ -123,7 +128,6 @@ STATE_CONFIG = {
         "fips": "42",
         "risk_tier": "moderate",
         "composite_risk_range": (0.38, 0.52),
-        "target_risk": 0.45,
         "aqi_range": (42.0, 68.0),
         "pollen_range": (2.1, 3.2),
         "transit_barrier_range": (0.28, 0.52),
@@ -134,7 +138,6 @@ STATE_CONFIG = {
         "fips": "17",
         "risk_tier": "moderate",
         "composite_risk_range": (0.35, 0.48),
-        "target_risk": 0.41,
         "aqi_range": (38.0, 65.0),
         "pollen_range": (2.0, 3.0),
         "transit_barrier_range": (0.25, 0.48),
@@ -145,7 +148,6 @@ STATE_CONFIG = {
         "fips": "50",
         "risk_tier": "low",
         "composite_risk_range": (0.10, 0.26),
-        "target_risk": 0.18,
         "aqi_range": (15.0, 35.0),
         "pollen_range": (1.0, 2.0),
         "transit_barrier_range": (0.15, 0.35),
@@ -156,7 +158,6 @@ STATE_CONFIG = {
         "fips": "33",
         "risk_tier": "low",
         "composite_risk_range": (0.14, 0.30),
-        "target_risk": 0.22,
         "aqi_range": (18.0, 38.0),
         "pollen_range": (1.1, 2.2),
         "transit_barrier_range": (0.15, 0.35),
@@ -167,7 +168,6 @@ STATE_CONFIG = {
         "fips": "27",
         "risk_tier": "low",
         "composite_risk_range": (0.18, 0.32),
-        "target_risk": 0.25,
         "aqi_range": (20.0, 42.0),
         "pollen_range": (1.4, 2.5),
         "transit_barrier_range": (0.18, 0.38),
@@ -178,7 +178,6 @@ STATE_CONFIG = {
         "fips": "08",
         "risk_tier": "low",
         "composite_risk_range": (0.20, 0.34),
-        "target_risk": 0.28,
         "aqi_range": (25.0, 48.0),
         "pollen_range": (1.5, 2.8),
         "transit_barrier_range": (0.20, 0.40),
@@ -212,9 +211,9 @@ def generate_geo_pdi_data():
 
     for state, cfg in STATE_CONFIG.items():
         fips = cfg["fips"]
+        hcc_range, struct_range, aqi_proxy_range = TIER_PROXY_RANGES[cfg["risk_tier"]]
         for zip_code in cfg["zips"]:
-            low_r, high_r = cfg["composite_risk_range"]
-            if zip_code in ["33010", "33142"]:
+            if zip_code in FL_HOTSPOT_ZIPS:
                 comp_risk = 0.88 if zip_code == "33010" else 0.89
                 aqi = round(random.uniform(132.0, 145.0), 1)
                 pollen = round(random.uniform(4.5, 4.8), 2)
@@ -223,42 +222,15 @@ def generate_geo_pdi_data():
                 hcc_inefficiency = round(random.uniform(1.95, 2.25), 3)
                 struct_barrier = round(random.uniform(0.80, 0.90), 3)
                 aqi_proxy = round(random.uniform(0.88, 0.95), 3)
-            elif state in ["FL", "CA", "TX", "OH"]:
-                comp_risk = round(random.uniform(low_r, high_r), 3)
-                aqi = round(random.uniform(cfg["aqi_range"][0], cfg["aqi_range"][1]), 1)
-                pollen = round(random.uniform(cfg["pollen_range"][0], cfg["pollen_range"][1]), 2)
-                food_desert = round(random.uniform(cfg["food_desert_range"][0], cfg["food_desert_range"][1]), 3)
-                transit_barrier = round(random.uniform(cfg["transit_barrier_range"][0], cfg["transit_barrier_range"][1]), 3)
-                hcc_inefficiency = round(random.uniform(1.40, 2.05), 3)
-                struct_barrier = round(random.uniform(0.65, 0.88), 3)
-                aqi_proxy = round(random.uniform(0.72, 0.91), 3)
-            elif state in ["GA", "NC", "AZ", "MI"]:
-                comp_risk = round(random.uniform(low_r, high_r), 3)
-                aqi = round(random.uniform(cfg["aqi_range"][0], cfg["aqi_range"][1]), 1)
-                pollen = round(random.uniform(cfg["pollen_range"][0], cfg["pollen_range"][1]), 2)
-                food_desert = round(random.uniform(cfg["food_desert_range"][0], cfg["food_desert_range"][1]), 3)
-                transit_barrier = round(random.uniform(cfg["transit_barrier_range"][0], cfg["transit_barrier_range"][1]), 3)
-                hcc_inefficiency = round(random.uniform(1.05, 1.45), 3)
-                struct_barrier = round(random.uniform(0.45, 0.68), 3)
-                aqi_proxy = round(random.uniform(0.50, 0.72), 3)
-            elif state in ["NY", "PA", "IL"]:
-                comp_risk = round(random.uniform(low_r, high_r), 3)
-                aqi = round(random.uniform(cfg["aqi_range"][0], cfg["aqi_range"][1]), 1)
-                pollen = round(random.uniform(cfg["pollen_range"][0], cfg["pollen_range"][1]), 2)
-                food_desert = round(random.uniform(cfg["food_desert_range"][0], cfg["food_desert_range"][1]), 3)
-                transit_barrier = round(random.uniform(cfg["transit_barrier_range"][0], cfg["transit_barrier_range"][1]), 3)
-                hcc_inefficiency = round(random.uniform(0.80, 1.15), 3)
-                struct_barrier = round(random.uniform(0.30, 0.52), 3)
-                aqi_proxy = round(random.uniform(0.35, 0.52), 3)
-            else: # Low risk
-                comp_risk = round(random.uniform(low_r, high_r), 3)
-                aqi = round(random.uniform(cfg["aqi_range"][0], cfg["aqi_range"][1]), 1)
-                pollen = round(random.uniform(cfg["pollen_range"][0], cfg["pollen_range"][1]), 2)
-                food_desert = round(random.uniform(cfg["food_desert_range"][0], cfg["food_desert_range"][1]), 3)
-                transit_barrier = round(random.uniform(cfg["transit_barrier_range"][0], cfg["transit_barrier_range"][1]), 3)
-                hcc_inefficiency = round(random.uniform(0.30, 0.75), 3)
-                struct_barrier = round(random.uniform(0.10, 0.32), 3)
-                aqi_proxy = round(random.uniform(0.12, 0.30), 3)
+            else:
+                comp_risk = round(random.uniform(*cfg["composite_risk_range"]), 3)
+                aqi = round(random.uniform(*cfg["aqi_range"]), 1)
+                pollen = round(random.uniform(*cfg["pollen_range"]), 2)
+                food_desert = round(random.uniform(*cfg["food_desert_range"]), 3)
+                transit_barrier = round(random.uniform(*cfg["transit_barrier_range"]), 3)
+                hcc_inefficiency = round(random.uniform(*hcc_range), 3)
+                struct_barrier = round(random.uniform(*struct_range), 3)
+                aqi_proxy = round(random.uniform(*aqi_proxy_range), 3)
 
             pdi_embed = generate_pdi_embedding(comp_risk, aqi, pollen)
 
@@ -285,10 +257,8 @@ def generate_geo_pdi_data():
     return geo_pdi_list, proxies_list
 
 
-def generate_members_data(geo_pdi_list, num_members=5000):
+def generate_members_data(geo_pdi_list=None, num_members=5000):
     """Generates 5,000 synthetic patient members calibrated to exact specs."""
-    geo_lookup = {item["zip"]: item for item in geo_pdi_list}
-
     state_weights = {
         "FL": 0.16,
         "CA": 0.14,
@@ -307,11 +277,6 @@ def generate_members_data(geo_pdi_list, num_members=5000):
         "CO": 0.01
     }
 
-    zips_by_state = {}
-    for z, data in geo_lookup.items():
-        st = data["state"]
-        zips_by_state.setdefault(st, []).append(z)
-
     members = []
     states_list = list(state_weights.keys())
     weights_list = [state_weights[s] for s in states_list]
@@ -320,29 +285,24 @@ def generate_members_data(geo_pdi_list, num_members=5000):
         member_id = f"MBR-{i:05d}"
         state = random.choices(states_list, weights=weights_list, k=1)[0]
         fips = STATE_CONFIG[state]["fips"]
-        
-        if state == "FL":
-            if random.random() < 0.40:
-                zip_code = random.choice(["33010", "33142"])
-            else:
-                zip_code = random.choice(zips_by_state["FL"])
+
+        if state == "FL" and random.random() < 0.40:
+            zip_code = random.choice(FL_HOTSPOT_ZIPS)
         else:
-            zip_code = random.choice(zips_by_state[state])
+            zip_code = random.choice(STATE_CONFIG[state]["zips"])
 
-        geo_info = geo_lookup[zip_code]
-        env_risk = geo_info["composite_environmental_risk"]
+        is_fl_hotspot_40_50 = state == "FL" and zip_code in FL_HOTSPOT_ZIPS and random.random() < 0.50
 
-        is_fl_hotspot_40_50 = (state == "FL" and zip_code in ["33010", "33142"] and random.random() < 0.50)
-        
         if is_fl_hotspot_40_50:
             age = random.randint(40, 50)
         else:
             age = int(np.clip(np.random.normal(52, 16), 18, 85))
 
         gender = random.choice(["M", "F"])
+        in_fl_target = _is_fl_target_cohort(state, age, zip_code)
 
         conditions = []
-        if state == "FL" and (40 <= age <= 50) and zip_code in ["33010", "33142"]:
+        if in_fl_target:
             # Exact 14.2% COPD probability for Florida target cohort
             if random.random() < 0.142:
                 conditions.append("copd")
@@ -361,7 +321,6 @@ def generate_members_data(geo_pdi_list, num_members=5000):
         if not conditions:
             conditions.append("none")
 
-        # Base HCC calculation
         base_hcc = 0.52 + (0.009 * age)
         if "copd" in conditions:
             base_hcc += 0.38
@@ -370,8 +329,7 @@ def generate_members_data(geo_pdi_list, num_members=5000):
         if "hypertension" in conditions:
             base_hcc += 0.15
 
-        # Key demo cohort: FL age 40-50 in 33010/33142
-        if state == "FL" and (40 <= age <= 50) and zip_code in ["33010", "33142"]:
+        if in_fl_target:
             hcc_score = round(float(np.clip(np.random.normal(0.93, 0.12), 0.60, 1.40)), 2)
             # Cost distribution calibrated around median $13,900
             mu = math.log(13900)
@@ -396,21 +354,19 @@ def generate_members_data(geo_pdi_list, num_members=5000):
             "total_cost": total_cost
         })
 
-    # Calibrate entire population median total_cost to exactly $9,080 and mean HCC to 1.10
-    # Rescale non-target cohort costs slightly to match exact $9,080 median
-    all_costs = [m["total_cost"] for m in members]
-    curr_median = np.median(all_costs)
+    # Rescale non-target cohort costs slightly so overall population median hits $9,080
+    curr_median = np.median([m["total_cost"] for m in members])
     scale_factor = 9080.0 / curr_median
 
     for m in members:
-        if not (m["state"] == "FL" and (40 <= m["age"] <= 50) and m["zip"] in ["33010", "33142"]):
+        if not _is_fl_target_cohort(m["state"], m["age"], m["zip"]):
             m["total_cost"] = round(m["total_cost"] * scale_factor, 2)
 
     return members
 
 
-def generate_baseline_stats(members, geo_pdi_list):
-    """Calculates population baseline metrics in long-format EAV."""
+def generate_baseline_stats(members=None, geo_pdi_list=None):
+    """Returns calibrated target population baseline records in long-format EAV."""
     baseline_records = [
         {
             "cluster": "ALL",
@@ -477,37 +433,28 @@ def main():
     members_list = generate_members_data(geo_pdi_list, num_members=5000)
     baseline_stats = generate_baseline_stats(members_list, geo_pdi_list)
 
-    with open(os.path.join(DATA_DIR, "synthetic_geo_pdi.json"), "w", encoding="utf-8") as f:
-        json.dump(geo_pdi_list, f, indent=2)
-    print(f" Saved {len(geo_pdi_list)} geo PDI records to data/synthetic_geo_pdi.json")
+    datasets = [
+        ("synthetic_geo_pdi.json", geo_pdi_list, "geo PDI records"),
+        ("synthetic_proxies.json", proxies_list, "proxy records"),
+        ("synthetic_members.json", members_list, "patient member records"),
+        ("synthetic_baseline_stats.json", baseline_stats, "baseline stats"),
+    ]
+    for filename, payload, label in datasets:
+        with open(os.path.join(DATA_DIR, filename), "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        print(f" Saved {len(payload)} {label} to data/{filename}")
 
-    with open(os.path.join(DATA_DIR, "synthetic_proxies.json"), "w", encoding="utf-8") as f:
-        json.dump(proxies_list, f, indent=2)
-    print(f" Saved {len(proxies_list)} proxy records to data/synthetic_proxies.json")
-
-    with open(os.path.join(DATA_DIR, "synthetic_members.json"), "w", encoding="utf-8") as f:
-        json.dump(members_list, f, indent=2)
-    print(f" Saved {len(members_list)} patient member records to data/synthetic_members.json")
-
-    with open(os.path.join(DATA_DIR, "synthetic_baseline_stats.json"), "w", encoding="utf-8") as f:
-        json.dump(baseline_stats, f, indent=2)
-    print(f" Saved {len(baseline_stats)} baseline stats to data/synthetic_baseline_stats.json")
-
-    # Final Verification Summary
     all_costs = [m["total_cost"] for m in members_list]
     all_hccs = [m["hcc_score"] for m in members_list]
-    all_copds = [1 for m in members_list if "copd" in m["chronic_conditions"]]
-    
+    copd_count = sum(1 for m in members_list if "copd" in m["chronic_conditions"])
+
     print("\n--- Final Population Baseline Check ---")
     print(f"Total Members: {len(members_list)}")
     print(f"Population Median Cost: ${np.median(all_costs):,.2f} (Target: $9,080.00)")
     print(f"Population Mean HCC: {np.mean(all_hccs):.2f} (Target: 1.10)")
-    print(f"Population COPD Prevalence: {len(all_copds)/len(members_list)*100:.1f}% (Target: 8.2%)")
+    print(f"Population COPD Prevalence: {copd_count/len(members_list)*100:.1f}% (Target: 8.2%)")
 
-    fl_cohort = [
-        m for m in members_list 
-        if m["state"] == "FL" and (40 <= m["age"] <= 50) and m["zip"] in ["33010", "33142"]
-    ]
+    fl_cohort = [m for m in members_list if _is_fl_target_cohort(m["state"], m["age"], m["zip"])]
     if fl_cohort:
         fl_costs = [m["total_cost"] for m in fl_cohort]
         fl_hcc = [m["hcc_score"] for m in fl_cohort]
