@@ -141,6 +141,6 @@ def get_executive_dashboard_surface(
     return build_surface(surface_id, root_id, components)
 
 
-def render_dashboard_a2ui() -> str:
+def render_dashboard_a2ui(**kwargs) -> str:
     """Returns the formatted <a2ui-json> string for the Executive Dashboard."""
-    return format_a2ui_payload(get_executive_dashboard_surface())
+    return format_a2ui_payload(get_executive_dashboard_surface(**kwargs))

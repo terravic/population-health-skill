@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ import unittest
 import urllib.error
 import urllib.request
 from contextlib import redirect_stdout
+from html.parser import HTMLParser
 from unittest.mock import patch
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -48,12 +50,68 @@ from ui.vega_specs import (
 )
 
 
+def _clone_database(template_db: MockDatabase) -> MockDatabase:
+    """Clones an initialized in-memory MockDatabase via SQLite backup for fast isolated tests."""
+    clone = MockDatabase.__new__(MockDatabase)
+    clone.data_dir = template_db.data_dir
+    clone._lock = threading.RLock()
+    clone.conn = sqlite3.connect(":memory:", check_same_thread=False)
+    clone.conn.row_factory = sqlite3.Row
+    with template_db._lock:
+        template_db.conn.backup(clone.conn)
+    return clone
+
+
+class _ThemeSelectorParser(HTMLParser):
+    """Parses #themeSelector and its icon-only <button> children from HTML."""
+
+    def __init__(self):
+        super().__init__()
+        self.selector_attrs = None
+        self.buttons = {}
+        self._cur_btn = None
+        self._svg_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        if attr_map.get("id") == "themeSelector":
+            self.selector_attrs = attr_map
+        if tag == "button" and attr_map.get("id") in ("themeBtnLight", "themeBtnDark", "themeBtnSystem"):
+            self._cur_btn = {"attrs": attr_map, "has_svg": False, "visible_text": []}
+            self.buttons[attr_map["id"]] = self._cur_btn
+            return
+        if self._cur_btn is not None and tag == "svg":
+            self._cur_btn["has_svg"] = True
+            self._svg_depth += 1
+
+    def handle_endtag(self, tag):
+        if self._cur_btn is None:
+            return
+        if tag == "svg" and self._svg_depth > 0:
+            self._svg_depth -= 1
+        elif tag == "button":
+            self._cur_btn = None
+            self._svg_depth = 0
+
+    def handle_data(self, data):
+        if self._cur_btn is not None and self._svg_depth == 0:
+            self._cur_btn["visible_text"].append(data)
+
+
 class TestPopulationHealthSkill(unittest.TestCase):
     """Full test suite covering database, engines, HTTP server, UI surfaces, and regressions."""
 
+    @classmethod
+    def setUpClass(cls):
+        cls._template_db = MockDatabase()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._template_db.conn.close()
+
     def setUp(self):
-        # Isolated per-test database and engine instances prevent cross-test state pollution
-        self.db = MockDatabase()
+        # Isolated per-test database clone prevents cross-test state pollution without reparsing JSON
+        self.db = _clone_database(self._template_db)
         self.pqa = MockPQAEngine()
         self.pea = MockPEAEngine(db=self.db, pqa=self.pqa)
         self.nl2sql = MockNL2SQLEngine(db=self.db)
@@ -401,7 +459,6 @@ class TestPopulationHealthSkill(unittest.TestCase):
                 return err.code, dict(err.headers), err.read()
 
         with patch.object(serve_web_preview, "get_database", return_value=self.db), \
-             patch.object(serve_web_preview, "get_nl2sql_engine", return_value=self.nl2sql), \
              patch.object(serve_web_preview, "get_pie_engine", return_value=self.pie), \
              patch.object(serve_web_preview, "get_pea_engine", return_value=self.pea):
             try:
@@ -483,6 +540,13 @@ class TestPopulationHealthSkill(unittest.TestCase):
                 )
                 self.assertEqual(code, 200)
                 self.assertEqual(json.loads(raw)["status"], "DISPATCHED")
+
+                code, _, _ = request(
+                    "/api/dispatch_outreach",
+                    method="POST",
+                    body=json.dumps({"state": "FL", "age_min": True, "age_max": 50}).encode(),
+                )
+                self.assertEqual(code, 400)
             finally:
                 server.shutdown()
                 server.server_close()
@@ -544,6 +608,45 @@ class TestPopulationHealthSkill(unittest.TestCase):
                     if match:
                         offenders.append(f"{rel}:{lineno}: {match.group(0)}")
         self.assertEqual(offenders, [], f"Internal codename(s) found: {offenders}")
+
+    def test_20_icon_only_three_way_theme_selector(self):
+        """Verify Canvas HTML and Web Preview both expose an icon-only Light/Dark/System selector."""
+        canvas_html = generate_canvas_html(db=self.db)
+        for label, doc in (
+            ("canvas", canvas_html),
+            ("web_preview", serve_web_preview.HTML_TEMPLATE),
+        ):
+            with self.subTest(dashboard=label):
+                self.assertNotIn("toggleTheme(", doc)
+                self.assertNotIn('id="theme-icon"', doc)
+                self.assertNotIn('id="theme-label"', doc)
+                self.assertNotIn('id="theme-toggle-btn"', doc)
+                self.assertIn("prefers-color-scheme: dark", doc)
+                self.assertIn("addEventListener('change'", doc)
+                self.assertIn("localStorage.getItem('ph-theme')", doc)
+
+                parser = _ThemeSelectorParser()
+                parser.feed(doc)
+                self.assertIsNotNone(parser.selector_attrs, f"#themeSelector not found in {label}")
+                self.assertEqual(parser.selector_attrs.get("role"), "group")
+                self.assertEqual(parser.selector_attrs.get("aria-label"), "Color theme")
+
+                for btn_id, mode in (
+                    ("themeBtnLight", "light"),
+                    ("themeBtnDark", "dark"),
+                    ("themeBtnSystem", "system"),
+                ):
+                    self.assertIn(btn_id, parser.buttons, f"{btn_id} button not found in {label}")
+                    btn = parser.buttons[btn_id]
+                    attrs = btn["attrs"]
+                    self.assertEqual(attrs.get("data-theme"), mode)
+                    self.assertEqual(attrs.get("aria-pressed"), "false")
+                    self.assertTrue(attrs.get("aria-label"))
+                    self.assertTrue(attrs.get("title"))
+                    self.assertNotIn("onclick", attrs)
+                    self.assertTrue(btn["has_svg"], f"{btn_id} missing inline <svg> in {label}")
+                    visible_text = "".join(btn["visible_text"]).strip()
+                    self.assertEqual(visible_text, "", f"Unexpected visible text in {btn_id}: {visible_text!r}")
 
 
 if __name__ == "__main__":

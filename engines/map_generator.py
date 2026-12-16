@@ -6,9 +6,13 @@ Generates:
 2. assets/regional_hotspots.png: 4-panel regional zoom chart (FL, CA, TX, OH)
 """
 
+import functools
 import json
 import os
 from statistics import mean
+from typing import Dict, List, NamedTuple, Tuple
+
+import numpy as np
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
@@ -55,17 +59,68 @@ STATE_LABEL_CUSTOM = {
     "TX": (-99.0, 31.2),
 }
 
+DEFAULT_STATE_RISK = 0.35
 HOTSPOT_STATES = frozenset({"FL", "CA", "TX", "OH"})
 SKIP_LABEL_STATES = frozenset({"DC", "RI", "DE"})
 BOLD_LABEL_STATES = frozenset({"FL", "CA", "TX", "OH", "NY", "IL", "GA", "NC"})
 RISK_LABEL_STATES = frozenset({"FL", "CA", "TX", "OH", "GA", "NC", "NY", "PA"})
 
-HOTSPOT_CALLOUTS = (
-    ("FL", "★ Florida Coast\nRisk: 0.88 (+$6,400/mbr)", (0.8, 0.0), (4.2, -1.0), "#f87171", "#ef4444", "#fca5a5", 9),
-    ("CA", "★ Central Valley CA\nRisk: 0.84 (AQI PM2.5: 142)", (0.0, 0.0), (-6.5, 2.5), "#fb923c", "#f97316", "#fdba74", 9),
-    ("TX", "★ Gulf Corridor (TX)\nRisk: 0.81 (Industrial PM)", (2.5, -1.5), (1.0, -5.5), "#f97316", "#f97316", "#fed7aa", 8.5),
-    ("OH", "★ Ohio River Valley (OH)\nRisk: 0.78 (Basin AQI: 108)", (0.0, 0.0), (3.0, 3.8), "#fb923c", "#fb923c", "#fed7aa", 8.5),
+# (scale, x_offset, y_offset) for Alaska & Hawaii bottom-left map insets
+INSET_TRANSFORMS: Dict[str, Tuple[float, float, float]] = {
+    "AK": (0.35, -120.0, 24.0),
+    "HI": (1.0, -108.0, 24.5),
+}
+
+
+class HotspotCallout(NamedTuple):
+    code: str
+    label: str
+    xy_offset: Tuple[float, float]
+    text_offset: Tuple[float, float]
+    arrow_color: str
+    edge_color: str
+    text_color: str
+    font_size: float
+
+
+HOTSPOT_CALLOUTS: Tuple[HotspotCallout, ...] = (
+    HotspotCallout("FL", "★ Florida Coast\nRisk: 0.88 (+$6,400/mbr)", (0.8, 0.0), (4.2, -1.0), "#f87171", "#ef4444", "#fca5a5", 9),
+    HotspotCallout("CA", "★ Central Valley CA\nRisk: 0.84 (AQI PM2.5: 142)", (0.0, 0.0), (-6.5, 2.5), "#fb923c", "#f97316", "#fdba74", 9),
+    HotspotCallout("TX", "★ Gulf Corridor (TX)\nRisk: 0.81 (Industrial PM)", (2.5, -1.5), (1.0, -5.5), "#f97316", "#f97316", "#fed7aa", 8.5),
+    HotspotCallout("OH", "★ Ohio River Valley (OH)\nRisk: 0.78 (Basin AQI: 108)", (0.0, 0.0), (3.0, 3.8), "#fb923c", "#fb923c", "#fed7aa", 8.5),
 )
+
+REGIONAL_HOTSPOT_PANELS = (
+    {
+        "title": "Florida Coast Corridor (FL)",
+        "subtitle": "Key ZIPs: 33010, 33142 | Risk: 0.88",
+        "cost_gap": "+$4,820",
+        "metrics": {"AQI PM2.5": 138, "Pollen UPI": 4.6, "Transit Barrier": 0.82, "HCC Inefficiency": 2.10},
+        "color": "#bd0026",
+    },
+    {
+        "title": "Central Valley Corridor (CA)",
+        "subtitle": "Key ZIPs: 93201, 93706 | Risk: 0.84",
+        "cost_gap": "+$3,720",
+        "metrics": {"AQI PM2.5": 142, "Pollen UPI": 3.9, "Transit Barrier": 0.74, "HCC Inefficiency": 1.85},
+        "color": "#e11d48",
+    },
+    {
+        "title": "Gulf Industrial Corridor (TX)",
+        "subtitle": "Key ZIPs: 77012, 77502 | Risk: 0.81",
+        "cost_gap": "+$3,320",
+        "metrics": {"AQI PM2.5": 122, "Pollen UPI": 4.2, "Transit Barrier": 0.70, "HCC Inefficiency": 1.72},
+        "color": "#f97316",
+    },
+    {
+        "title": "Ohio River Valley (OH)",
+        "subtitle": "Key ZIPs: 45202, 43952 | Risk: 0.78",
+        "cost_gap": "+$2,820",
+        "metrics": {"AQI PM2.5": 108, "Pollen UPI": 3.6, "Transit Barrier": 0.65, "HCC Inefficiency": 1.60},
+        "color": "#fb923c",
+    },
+)
+REGIONAL_METRIC_SCALES = np.array([160.0, 5.0, 1.0, 2.5], dtype=float)
 
 # Color ramp: Yellow -> Orange -> Red -> Deep Crimson
 COLOR_RAMP = [
@@ -78,52 +133,169 @@ COLOR_RAMP = [
 ]
 
 
-def _get_matplotlib():
-    """Lazily imports matplotlib with headless Agg backend to avoid import-time overhead."""
+@functools.lru_cache(maxsize=1)
+def _get_pyplot():
+    """Lazily imports matplotlib.pyplot with headless Agg backend once per process."""
     import matplotlib
     matplotlib.use("Agg")
-    import matplotlib.colors as mcolors
     import matplotlib.pyplot as plt
-    from matplotlib.patches import Polygon
+    return plt
+
+
+@functools.lru_cache(maxsize=1)
+def _get_heatmap_tools():
+    """Lazily imports heatmap-specific matplotlib objects and caches the risk colormap."""
+    plt = _get_pyplot()
+    import matplotlib
+    import matplotlib.colors as mcolors
+    from matplotlib.collections import PolyCollection
 
     cmap = mcolors.LinearSegmentedColormap.from_list("population_health_geo_risk", COLOR_RAMP)
-    return matplotlib, plt, Polygon, mcolors, cmap
+    return matplotlib, plt, PolyCollection, mcolors, cmap
 
 
-def _transform_inset_ring(code, ring):
-    """Transforms Alaska and Hawaii polygon rings into bottom-left map insets."""
-    xs = [pt[0] for pt in ring]
-    ys = [pt[1] for pt in ring]
-    if code == "AK":
-        min_x, min_y = min(xs), min(ys)
-        xs = [(x - min_x) * 0.35 - 120 for x in xs]
-        ys = [(y - min_y) * 0.35 + 24 for y in ys]
-        return xs, ys, list(zip(xs, ys))
-    if code == "HI":
-        min_x, min_y = min(xs), min(ys)
-        xs = [(x - min_x) - 108 for x in xs]
-        ys = [(y - min_y) + 24.5 for y in ys]
-        return xs, ys, list(zip(xs, ys))
-    return xs, ys, ring
+def _extract_polygons(geometry: Dict) -> List:
+    """Returns outer polygon coordinate lists from a GeoJSON Polygon or MultiPolygon."""
+    gtype = geometry["type"]
+    coords = geometry["coordinates"]
+    if gtype == "Polygon":
+        return [coords]
+    if gtype == "MultiPolygon":
+        return coords
+    return []
+
+
+def _transform_inset_ring(code: str, ring) -> np.ndarray:
+    """Converts a polygon ring to a float ndarray and shifts AK/HI into map insets."""
+    pts = np.asarray(ring, dtype=float)
+    transform = INSET_TRANSFORMS.get(code)
+    if transform is not None:
+        scale, x_offset, y_offset = transform
+        pts = (pts - pts.min(axis=0)) * scale + np.array([x_offset, y_offset])
+    return pts
+
+
+def _draw_state_polygons(ax, geo_data, state_risks, cmap, PolyCollection) -> Dict[str, Tuple[float, float]]:
+    """Draws all US state polygons via batched PolyCollections and returns label centroids."""
+    base_verts, base_colors = [], []
+    hotspot_verts, hotspot_colors = [], []
+    state_centroids: Dict[str, Tuple[float, float]] = {}
+
+    for feature in geo_data["features"]:
+        code = STATE_NAME_TO_CODE.get(feature["properties"]["name"], "")
+        if code == "PR":
+            continue
+
+        color = cmap(state_risks.get(code, DEFAULT_STATE_RISK))
+        is_hotspot = code in HOTSPOT_STATES
+        target_verts = hotspot_verts if is_hotspot else base_verts
+        target_colors = hotspot_colors if is_hotspot else base_colors
+
+        need_centroid = bool(code) and code not in STATE_LABEL_CUSTOM
+        coord_sum = np.zeros(2, dtype=float)
+        coord_count = 0
+        has_polys = False
+
+        for poly in _extract_polygons(feature["geometry"]):
+            pts = _transform_inset_ring(code, poly[0])
+            target_verts.append(pts)
+            target_colors.append(color)
+            has_polys = True
+            if need_centroid and len(pts):
+                coord_sum += pts.sum(axis=0)
+                coord_count += len(pts)
+
+        if has_polys and code:
+            if code in STATE_LABEL_CUSTOM:
+                state_centroids[code] = STATE_LABEL_CUSTOM[code]
+            elif coord_count:
+                cx, cy = coord_sum / coord_count
+                state_centroids[code] = (float(cx), float(cy))
+
+    if base_verts:
+        ax.add_collection(PolyCollection(
+            base_verts,
+            facecolors=base_colors,
+            edgecolors="#334155",
+            linewidths=0.8,
+            alpha=0.92,
+            zorder=3,
+        ))
+    if hotspot_verts:
+        # Render hotspots above base states so white borders stay crisp and unoccluded
+        ax.add_collection(PolyCollection(
+            hotspot_verts,
+            facecolors=hotspot_colors,
+            edgecolors="#ffffff",
+            linewidths=1.8,
+            alpha=0.92,
+            zorder=3.5,
+        ))
+    return state_centroids
+
+
+def _draw_state_labels(ax, state_centroids, state_risks):
+    """Draws state abbreviations and risk scores over state centroids."""
+    for code, (cx, cy) in state_centroids.items():
+        if code in SKIP_LABEL_STATES:
+            continue
+        risk = state_risks.get(code, DEFAULT_STATE_RISK)
+        text_color = "#ffffff" if risk > 0.45 else "#0b1120"
+        font_weight = "bold" if code in BOLD_LABEL_STATES else "normal"
+        font_size = 9 if code in HOTSPOT_STATES else 7.5
+
+        ax.text(
+            cx, cy + 0.15, code,
+            ha="center", va="center",
+            fontsize=font_size, fontweight=font_weight,
+            color=text_color, zorder=5,
+        )
+        if code in RISK_LABEL_STATES:
+            ax.text(
+                cx, cy - 0.55, f"{risk:.2f}",
+                ha="center", va="center",
+                fontsize=6.5, fontweight="semibold",
+                color=text_color, alpha=0.9, zorder=5,
+            )
 
 
 def _draw_hotspot_callouts(ax, state_centroids):
     """Draws annotated callout boxes for the 4 primary high-liability corridors."""
-    for code, label, (dx, dy), (tx, ty), arrow_color, edge_color, text_color, font_size in HOTSPOT_CALLOUTS:
-        if code not in state_centroids:
+    for callout in HOTSPOT_CALLOUTS:
+        if callout.code not in state_centroids:
             continue
-        cx, cy = state_centroids[code]
+        cx, cy = state_centroids[callout.code]
+        dx, dy = callout.xy_offset
+        tx, ty = callout.text_offset
         ax.annotate(
-            label,
+            callout.label,
             xy=(cx + dx, cy + dy),
             xytext=(cx + tx, cy + ty),
-            arrowprops=dict(facecolor=arrow_color, shrink=0.10, width=1.5, headwidth=6, edgecolor="none"),
-            bbox=dict(boxstyle="round,pad=0.4", facecolor="#1e293b", edgecolor=edge_color, linewidth=1.5),
-            color=text_color,
-            fontsize=font_size,
+            arrowprops=dict(facecolor=callout.arrow_color, shrink=0.10, width=1.5, headwidth=6, edgecolor="none"),
+            bbox=dict(boxstyle="round,pad=0.4", facecolor="#1e293b", edgecolor=callout.edge_color, linewidth=1.5),
+            color=callout.text_color,
+            fontsize=callout.font_size,
             fontweight="bold",
             zorder=6,
         )
+
+
+def _draw_colorbar(fig, matplotlib, mcolors, cmap):
+    """Adds horizontal risk-tier legend colorbar below the US heatmap."""
+    norm = mcolors.Normalize(vmin=0.0, vmax=1.0)
+    cbar_ax = fig.add_axes([0.22, 0.08, 0.56, 0.035])
+    cb = matplotlib.colorbar.ColorbarBase(cbar_ax, cmap=cmap, norm=norm, orientation="horizontal")
+    cb.set_ticks([0.15, 0.45, 0.65, 0.85, 0.95])
+    cb.set_ticklabels([
+        "Low (0.0-0.34)\n[VT, NH, MN, CO]",
+        "Moderate (0.35-0.54)\n[NY, PA, IL]",
+        "Med-High (0.55-0.74)\n[GA, NC, AZ, MI]",
+        "High Risk (0.75-0.90)\n[FL, CA, TX, OH]",
+        "Extreme (>0.90)\n[FL Coast ZIPs]",
+    ])
+    cb.ax.tick_params(labelsize=8, colors="#cbd5e1", length=0)
+    cb.outline.set_edgecolor("#334155")
+    cb.outline.set_linewidth(1.0)
 
 
 def get_state_risk_data(data_dir: str = DATA_DIR):
@@ -143,7 +315,7 @@ def get_state_risk_data(data_dir: str = DATA_DIR):
 
 def render_us_risk_heatmap(output_path=None):
     """Renders a true geographic US Risk Heat Map using geographic state polygons."""
-    matplotlib, plt, Polygon, mcolors, cmap = _get_matplotlib()
+    matplotlib, plt, PolyCollection, mcolors, cmap = _get_heatmap_tools()
 
     if output_path is None:
         output_path = os.path.join(ASSETS_DIR, "us_risk_heatmap.png")
@@ -161,97 +333,22 @@ def render_us_risk_heatmap(output_path=None):
     fig, ax = plt.subplots(figsize=(15, 9), facecolor="#0b1120")
     try:
         ax.set_facecolor("#0b1120")
-        state_centroids = {}
-
-        for feature in geo_data["features"]:
-            name = feature["properties"]["name"]
-            code = STATE_NAME_TO_CODE.get(name, "")
-            if code == "PR":
-                continue
-
-            risk_val = state_risks.get(code, 0.35)
-            color = cmap(risk_val)
-            is_key_hotspot = code in HOTSPOT_STATES
-            edge_color = "#ffffff" if is_key_hotspot else "#334155"
-            line_width = 1.8 if is_key_hotspot else 0.8
-
-            geom = feature["geometry"]
-            gtype = geom["type"]
-            coords = geom["coordinates"]
-            polys = [coords] if gtype == "Polygon" else (coords if gtype == "MultiPolygon" else [])
-
-            all_xs = []
-            all_ys = []
-
-            for poly in polys:
-                xs, ys, ring = _transform_inset_ring(code, poly[0])
-                all_xs.extend(xs)
-                all_ys.extend(ys)
-                ax.add_patch(
-                    Polygon(
-                        ring,
-                        closed=True,
-                        facecolor=color,
-                        edgecolor=edge_color,
-                        linewidth=line_width,
-                        alpha=0.92,
-                        zorder=3,
-                    )
-                )
-
-            if all_xs and all_ys and code:
-                state_centroids[code] = STATE_LABEL_CUSTOM.get(code, (float(mean(all_xs)), float(mean(all_ys))))
-
-        for code, (cx, cy) in state_centroids.items():
-            if code in SKIP_LABEL_STATES:
-                continue  # Avoid cluttering tiny states on main text pass
-            risk = state_risks.get(code, 0.35)
-            text_color = "#ffffff" if risk > 0.45 else "#0b1120"
-            font_weight = "bold" if code in BOLD_LABEL_STATES else "normal"
-            font_size = 9 if code in HOTSPOT_STATES else 7.5
-
-            ax.text(
-                cx, cy + 0.15, code,
-                ha="center", va="center",
-                fontsize=font_size, fontweight=font_weight,
-                color=text_color, zorder=5
-            )
-            if code in RISK_LABEL_STATES:
-                ax.text(
-                    cx, cy - 0.55, f"{risk:.2f}",
-                    ha="center", va="center",
-                    fontsize=6.5, fontweight="semibold",
-                    color=text_color, alpha=0.9, zorder=5
-                )
-
+        state_centroids = _draw_state_polygons(ax, geo_data, state_risks, cmap, PolyCollection)
+        _draw_state_labels(ax, state_centroids, state_risks)
         _draw_hotspot_callouts(ax, state_centroids)
 
         ax.text(
             -125, 50.8, "Population Health — USA Environmental Risk Heat Map",
-            fontsize=16, fontweight="bold", color="#f8fafc", ha="left"
+            fontsize=16, fontweight="bold", color="#f8fafc", ha="left",
         )
         ax.text(
             -125, 49.5, "Geographic Non-Clinical Exposure Index (AQI PM2.5 + Pollen + Transit Barrier + Food Desert Index)",
-            fontsize=10.5, color="#94a3b8", ha="left"
+            fontsize=10.5, color="#94a3b8", ha="left",
         )
-
         ax.text(-118, 23.2, "Alaska (AK)", fontsize=7.5, color="#94a3b8", ha="center")
         ax.text(-104, 23.2, "Hawaii (HI)", fontsize=7.5, color="#94a3b8", ha="center")
 
-        norm = mcolors.Normalize(vmin=0.0, vmax=1.0)
-        cbar_ax = fig.add_axes([0.22, 0.08, 0.56, 0.035])
-        cb = matplotlib.colorbar.ColorbarBase(cbar_ax, cmap=cmap, norm=norm, orientation='horizontal')
-        cb.set_ticks([0.15, 0.45, 0.65, 0.85, 0.95])
-        cb.set_ticklabels([
-            "Low (0.0-0.34)\n[VT, NH, MN, CO]",
-            "Moderate (0.35-0.54)\n[NY, PA, IL]",
-            "Med-High (0.55-0.74)\n[GA, NC, AZ, MI]",
-            "High Risk (0.75-0.90)\n[FL, CA, TX, OH]",
-            "Extreme (>0.90)\n[FL Coast ZIPs]"
-        ])
-        cb.ax.tick_params(labelsize=8, colors="#cbd5e1", length=0)
-        cb.outline.set_edgecolor("#334155")
-        cb.outline.set_linewidth(1.0)
+        _draw_colorbar(fig, matplotlib, mcolors, cmap)
 
         ax.set_xlim(-127, -65)
         ax.set_ylim(22, 52)
@@ -269,75 +366,49 @@ def render_us_risk_heatmap(output_path=None):
 
 def render_regional_hotspots(output_path=None):
     """Renders 4-panel regional zoom comparison chart (FL, CA, TX, OH)."""
-    _, plt, _, _, _ = _get_matplotlib()
+    plt = _get_pyplot()
     if output_path is None:
         output_path = os.path.join(ASSETS_DIR, "regional_hotspots.png")
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
     fig, axes = plt.subplots(2, 2, figsize=(12, 8), facecolor="#0b1120")
     try:
-        fig.suptitle("Population Health Regional Hot-Spot Analysis — Top 4 High-Liability Corridors", fontsize=15, fontweight="bold", color="#f8fafc", y=0.98)
+        fig.suptitle(
+            "Population Health Regional Hot-Spot Analysis — Top 4 High-Liability Corridors",
+            fontsize=15, fontweight="bold", color="#f8fafc", y=0.98,
+        )
 
-        regions = [
-            {
-                "title": "Florida Coast Corridor (FL)",
-                "subtitle": "Key ZIPs: 33010, 33142 | Risk: 0.88",
-                "cost_gap": "+$4,820",
-                "metrics": {"AQI PM2.5": 138, "Pollen UPI": 4.6, "Transit Barrier": 0.82, "HCC Inefficiency": 2.10},
-                "color": "#bd0026",
-                "ax": axes[0, 0]
-            },
-            {
-                "title": "Central Valley Corridor (CA)",
-                "subtitle": "Key ZIPs: 93201, 93706 | Risk: 0.84",
-                "cost_gap": "+$3,720",
-                "metrics": {"AQI PM2.5": 142, "Pollen UPI": 3.9, "Transit Barrier": 0.74, "HCC Inefficiency": 1.85},
-                "color": "#e11d48",
-                "ax": axes[0, 1]
-            },
-            {
-                "title": "Gulf Industrial Corridor (TX)",
-                "subtitle": "Key ZIPs: 77012, 77502 | Risk: 0.81",
-                "cost_gap": "+$3,320",
-                "metrics": {"AQI PM2.5": 122, "Pollen UPI": 4.2, "Transit Barrier": 0.70, "HCC Inefficiency": 1.72},
-                "color": "#f97316",
-                "ax": axes[1, 0]
-            },
-            {
-                "title": "Ohio River Valley (OH)",
-                "subtitle": "Key ZIPs: 45202, 43952 | Risk: 0.78",
-                "cost_gap": "+$2,820",
-                "metrics": {"AQI PM2.5": 108, "Pollen UPI": 3.6, "Transit Barrier": 0.65, "HCC Inefficiency": 1.60},
-                "color": "#fb923c",
-                "ax": axes[1, 1]
-            }
-        ]
-
-        max_scales = [160, 5.0, 1.0, 2.5]
-        for item in regions:
-            ax = item["ax"]
+        for ax, item in zip(axes.flat, REGIONAL_HOTSPOT_PANELS):
             ax.set_facecolor("#1e293b")
             keys = list(item["metrics"].keys())
             values = list(item["metrics"].values())
-            norm_vals = [v / m for v, m in zip(values, max_scales)]
+            norm_vals = np.asarray(values, dtype=float) / REGIONAL_METRIC_SCALES
 
-            bars = ax.barh(keys, norm_vals, color=item["color"], alpha=0.85, edgecolor="#ffffff", linewidth=0.5, height=0.55)
+            bars = ax.barh(
+                keys, norm_vals, color=item["color"], alpha=0.85,
+                edgecolor="#ffffff", linewidth=0.5, height=0.55,
+            )
 
             for bar, raw_val in zip(bars, values):
-                width = bar.get_width()
                 val_str = f"{raw_val:.1f}" if isinstance(raw_val, float) else f"{raw_val}"
-                ax.text(width + 0.03, bar.get_y() + bar.get_height()/2, val_str,
-                        va="center", ha="left", color="#f8fafc", fontsize=9, fontweight="bold")
+                ax.text(
+                    bar.get_width() + 0.03,
+                    bar.get_y() + bar.get_height() / 2,
+                    val_str,
+                    va="center", ha="left", color="#f8fafc", fontsize=9, fontweight="bold",
+                )
 
             ax.set_xlim(0, 1.25)
             ax.set_title(item["title"], fontsize=11, fontweight="bold", color="#f8fafc", loc="left", pad=8)
-            ax.text(0, 1.04, f"{item['subtitle']} | Liability Gap: {item['cost_gap']}/mbr", transform=ax.transAxes,
-                    fontsize=8.5, color="#94a3b8")
+            ax.text(
+                0, 1.04, f"{item['subtitle']} | Liability Gap: {item['cost_gap']}/mbr",
+                transform=ax.transAxes, fontsize=8.5, color="#94a3b8",
+            )
             ax.tick_params(colors="#cbd5e1", labelsize=8.5)
-            ax.spines['top'].set_visible(False)
-            ax.spines['right'].set_visible(False)
-            ax.spines['bottom'].set_color('#334155')
-            ax.spines['left'].set_color('#334155')
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            ax.spines["bottom"].set_color("#334155")
+            ax.spines["left"].set_color("#334155")
             ax.xaxis.set_visible(False)
 
         plt.tight_layout()

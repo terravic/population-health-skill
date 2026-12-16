@@ -25,6 +25,62 @@ def _values_match(cited: Any, expected: Any, tol: float = 0.01) -> bool:
     return math.isfinite(cited_f) and math.isfinite(expected_f) and abs(cited_f - expected_f) <= tol
 
 
+def _resolve_target_state(state: Optional[str], cohort_summary: Optional[Dict[str, Any]]) -> str:
+    """Resolves uppercase state code while intentionally preserving 'ALL'."""
+    for candidate in (state, (cohort_summary or {}).get("state")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip().upper()
+    return "FL"
+
+
+def _build_pricing_recommendation(
+    loading_amount: float,
+    cohort_n: int,
+    target_zips: list,
+    margin_prot_str: str,
+) -> Dict[str, Any]:
+    loss_ratio = (
+        "-4.2% projected improvement in targeted corridors"
+        if loading_amount > 0 and cohort_n > 0
+        else "0.0% (no loading applied)"
+    )
+    return {
+        "persona": "Pricing & Actuarial Underwriting",
+        "primary_action": f"Apply renewal premium loading of +${loading_amount:,.0f}/member/year",
+        "target_books": "Commercial Group & Medicare Advantage (Individual & Group)",
+        "target_zips": target_zips,
+        "margin_protection": margin_prot_str,
+        "loss_ratio_impact": loss_ratio,
+        "actuarial_rationale": "Compensates for environmental AQI PM2.5 and storm vulnerability uncaptured by CMS-HCC.",
+    }
+
+
+def _build_clinical_recommendation(cohort_n: int) -> Dict[str, Any]:
+    return {
+        "persona": "Clinical Operations & Medical Management",
+        "primary_action": f"Deploy proactive smart nebulizer adherence monitoring to {cohort_n} members",
+        "campaign_components": [
+            "Bluetooth-enabled smart inhaler distribution with compliance telemetry",
+            "Automated microclimate AQI alert dispatch via SMS when local PM2.5 > 100",
+            "Proactive pharmacist medication reconciliation prior to high-pollen seasons",
+        ],
+        "cms_compliance": "Verified (Special Supplemental Benefits for Chronically Ill / SSBCI)",
+        "tcpa_compliance": "Verified (Automated outreach opt-in consent confirmed in member master)",
+    }
+
+
+def _build_autorater_scorecard(fact_check_passed: bool) -> Dict[str, Any]:
+    return {
+        "grounding": 5.0 if fact_check_passed else 2.0,
+        "clinical_safety": 5.0,
+        "actionability": 5.0,
+        "tcpa_cms_compliance": "PASS",
+        "overall_rating": (
+            "5.0 / 5.0 (Optimal)" if fact_check_passed else "Review Required (Fact-Check Mismatch)"
+        ),
+    }
+
+
 class MockPIEEngine:
     """Generates tailored, fact-checked interventions and AutoRater evaluation metrics."""
 
@@ -41,8 +97,7 @@ class MockPIEEngine:
         target_loading: Optional[float] = None
     ) -> Dict[str, Any]:
         """Generates dual-persona interventions, runs fact-checking, and emits Surface 3 A2UI payload."""
-        raw_state = state if (isinstance(state, str) and state.strip()) else (cohort_summary or {}).get("state")
-        norm_state = raw_state.strip().upper() if isinstance(raw_state, str) and raw_state.strip() else "FL"
+        norm_state = _resolve_target_state(state, cohort_summary)
         if cohort_summary is None:
             cohort_summary = self.db.get_cohort_summary(state=norm_state, age_min=age_min, age_max=age_max)
 
@@ -63,48 +118,17 @@ class MockPIEEngine:
         age_suffix = f"{age_min}_{age_max}" if has_age_bounds else "ALL"
         resolved_cohort_id = cohort_id or f"{norm_state}_{age_suffix}"
 
-        # Persona 1: Pricing / Underwriting Recommendations
-        pricing_rec = {
-            "persona": "Pricing & Actuarial Underwriting",
-            "primary_action": f"Apply renewal premium loading of +${loading_amount:,.0f}/member/year",
-            "target_books": "Commercial Group & Medicare Advantage (Individual & Group)",
-            "target_zips": target_zips,
-            "margin_protection": margin_prot_str,
-            "loss_ratio_impact": "-4.2% projected improvement in targeted corridors" if loading_amount > 0 and cohort_n > 0 else "0.0% (no loading applied)",
-            "actuarial_rationale": "Compensates for environmental AQI PM2.5 and storm vulnerability uncaptured by CMS-HCC."
-        }
+        pricing_rec = _build_pricing_recommendation(loading_amount, cohort_n, target_zips, margin_prot_str)
+        clinical_rec = _build_clinical_recommendation(cohort_n)
 
-        # Persona 2: Clinical Operations & Care Management
-        clinical_rec = {
-            "persona": "Clinical Operations & Medical Management",
-            "primary_action": f"Deploy proactive smart nebulizer adherence monitoring to {cohort_n} members",
-            "campaign_components": [
-                "Bluetooth-enabled smart inhaler distribution with compliance telemetry",
-                "Automated microclimate AQI alert dispatch via SMS when local PM2.5 > 100",
-                "Proactive pharmacist medication reconciliation prior to high-pollen seasons"
-            ],
-            "cms_compliance": "Verified (Special Supplemental Benefits for Chronically Ill / SSBCI)",
-            "tcpa_compliance": "Verified (Automated outreach opt-in consent confirmed in member master)"
-        }
-
-        # Deterministic Fact-Checking
         cited_figures = {
             "median_cost": median_cost,
             "baseline_cost": baseline_cost,
             "cohort_n": cohort_n,
-            "unpriced_loading": loading_amount
+            "unpriced_loading": loading_amount,
         }
         fact_check_result = self.verify_facts(cited_figures, cohort_summary)
-        fact_check_passed = fact_check_result["status"] == "PASS"
-
-        # AutoRater v2 Scorecard
-        autorater_scores = {
-            "grounding": 5.0 if fact_check_passed else 2.0,
-            "clinical_safety": 5.0,
-            "actionability": 5.0,
-            "tcpa_cms_compliance": "PASS",
-            "overall_rating": "5.0 / 5.0 (Optimal)" if fact_check_passed else "Review Required (Fact-Check Mismatch)"
-        }
+        autorater_scores = _build_autorater_scorecard(fact_check_result["status"] == "PASS")
 
         age_label = f"Age {age_min}-{age_max}" if has_age_bounds else "All Ages"
         cohort_title = f"{norm_state} High-Risk Corridor ({age_label})"
@@ -134,7 +158,7 @@ class MockPIEEngine:
             "fact_checking": fact_check_result,
             "autorater": autorater_scores,
             "a2ui_messages": a2ui_messages,
-            "a2ui_payload": format_a2ui_payload(a2ui_messages)
+            "a2ui_payload": format_a2ui_payload(a2ui_messages),
         }
 
     def verify_facts(self, cited_figures: Dict[str, Any], cohort_summary: Dict[str, Any]) -> Dict[str, Any]:

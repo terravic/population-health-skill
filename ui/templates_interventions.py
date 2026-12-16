@@ -1,6 +1,6 @@
 """
 Surface 3: Actionable Interventions Card.
-Uses an A2UI data-bound list and structured cards to render persona-specific interventions:
+Uses structured A2UI cards and columns to render persona-specific interventions:
 1. Pricing / Underwriting: Renewal loading calibrated to cohort unpriced liability and margin protection.
 2. Clinical Operations: Proactive respiratory care management & nebulizer adherence (TCPA/CMS compliant).
 3. Fact-Checking Verification: Deterministic cross-verification against SQLite runtime view V_combined.
@@ -18,6 +18,23 @@ from ui.a2ui_catalog import (
     make_icon,
     format_a2ui_payload,
 )
+
+
+def _build_actuarial_rationale(cost_delta_pct: Optional[float]) -> str:
+    if cost_delta_pct is not None and cost_delta_pct > 0:
+        return (
+            f"Actuarial Rationale: Closes the +{cost_delta_pct:.1f}% claims gap uncaptured by baseline "
+            "CMS-HCC demographic risk adjusters."
+        )
+    if cost_delta_pct is not None:
+        return (
+            f"Actuarial Rationale: Cohort median cost is {cost_delta_pct:+.1f}% vs. national baseline; "
+            "monitor non-clinical exposure trends for renewal calibration."
+        )
+    return (
+        "Actuarial Rationale: Calibrates renewal loading to observed environmental cost disparity "
+        "uncaptured by CMS-HCC risk adjusters."
+    )
 
 
 def get_actionable_interventions_surface(
@@ -40,27 +57,12 @@ def get_actionable_interventions_surface(
     surface_id = "actionable-interventions"
     root_id = "interventions_root"
 
-    norm_state = (state or "FL").strip().upper()
+    norm_state = (state or "").strip().upper() or "FL"
     age_suffix = f"{age_min}_{age_max}" if (age_min is not None and age_max is not None) else "ALL"
     resolved_cohort_id = cohort_id or f"{norm_state}_{age_suffix}"
     zips_label = ", ".join(target_zips) if target_zips else f"target {norm_state} ZIPs"
     total_claims = total_claims_count if total_claims_count is not None else verified_claims_count
-
-    if cost_delta_pct is not None and cost_delta_pct > 0:
-        rationale_text = (
-            f"Actuarial Rationale: Closes the +{cost_delta_pct:.1f}% claims gap uncaptured by baseline "
-            "CMS-HCC demographic risk adjusters."
-        )
-    elif cost_delta_pct is not None:
-        rationale_text = (
-            f"Actuarial Rationale: Cohort median cost is {cost_delta_pct:+.1f}% vs. national baseline; "
-            "monitor non-clinical exposure trends for renewal calibration."
-        )
-    else:
-        rationale_text = (
-            "Actuarial Rationale: Calibrates renewal loading to observed environmental cost disparity "
-            "uncaptured by CMS-HCC risk adjusters."
-        )
+    rationale_text = _build_actuarial_rationale(cost_delta_pct)
 
     fc_icon_name = "check" if fact_check_status == "PASS" else "warning"
     fc_label = "PASSED" if fact_check_status == "PASS" else "FAILED"

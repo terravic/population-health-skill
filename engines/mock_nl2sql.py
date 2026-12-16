@@ -32,20 +32,15 @@ FULL_STATE_NAMES: Dict[str, str] = {
 ALL_STATE_CODES: Tuple[str, ...] = tuple(FULL_STATE_NAMES.values())
 AMBIGUOUS_LOWERCASE_CODES = frozenset({"oh", "co"})
 
-_FULL_STATE_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = tuple(
-    (re.compile(r"\b" + re.escape(name) + r"\b"), code)
-    for name, code in FULL_STATE_NAMES.items()
+_FULL_STATE_RE = re.compile(
+    r"\b(" + "|".join(re.escape(name) for name in sorted(FULL_STATE_NAMES, key=len, reverse=True)) + r")\b"
 )
-_UPPER_CODE_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = tuple(
-    (re.compile(r"\b" + code + r"\b"), code) for code in ALL_STATE_CODES
-)
+_UPPER_CODE_RE = re.compile(r"\b(" + "|".join(ALL_STATE_CODES) + r")\b")
 _PREP_CODE_RE = re.compile(
     r"\b(?:in|from|for|state)\s+(" + "|".join(c.lower() for c in ALL_STATE_CODES) + r")\b"
 )
-_LOWER_CODE_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = tuple(
-    (re.compile(r"\b" + code.lower() + r"\b"), code)
-    for code in ALL_STATE_CODES
-    if code.lower() not in AMBIGUOUS_LOWERCASE_CODES
+_LOWER_CODE_RE = re.compile(
+    r"\b(" + "|".join(c.lower() for c in ALL_STATE_CODES if c.lower() not in AMBIGUOUS_LOWERCASE_CODES) + r")\b"
 )
 _AGE_RANGE_RE = re.compile(r"(?:age|aged|ages)\s*(?:between\s*)?(\d{1,2})\s*(?:-|to|and)\s*(\d{1,2})")
 _POLLUTION_KEYWORDS = ("pollution", "hot spot", "hotspot", "high risk", "unpriced", "aqi")
@@ -53,25 +48,33 @@ _POLLUTION_KEYWORDS = ("pollution", "hot spot", "hotspot", "high risk", "unprice
 
 def _extract_state(raw_query: str, lower_query: str) -> Optional[str]:
     # Pass 1: Match full state names case-insensitively first (avoids "Oh, ... Vermont" -> OH)
-    for pattern, code in _FULL_STATE_PATTERNS:
-        if pattern.search(lower_query):
-            return code
+    full_match = _FULL_STATE_RE.search(lower_query)
+    if full_match:
+        return FULL_STATE_NAMES[full_match.group(1)]
 
     # Pass 2: Match exact uppercase 2-letter state codes on original query text
-    for pattern, code in _UPPER_CODE_PATTERNS:
-        if pattern.search(raw_query):
-            return code
+    upper_match = _UPPER_CODE_RE.search(raw_query)
+    if upper_match:
+        return upper_match.group(1)
 
     # Pass 3: Match lowercase 2-letter codes when preceded by location context or unambiguous
     prep_match = _PREP_CODE_RE.search(lower_query)
     if prep_match:
         return prep_match.group(1).upper()
 
-    for pattern, code in _LOWER_CODE_PATTERNS:
-        if pattern.search(lower_query):
-            return code
+    lower_match = _LOWER_CODE_RE.search(lower_query)
+    if lower_match:
+        return lower_match.group(1).upper()
 
     return None
+
+
+def _format_age_label(age_min: Optional[int], age_max: Optional[int]) -> str:
+    if age_min is not None and age_max is not None:
+        return f"Age {age_min}-{age_max}"
+    if age_min is not None:
+        return f"Age {age_min}+"
+    return "All Ages"
 
 
 def _extract_age_range(lower_query: str) -> Tuple[Optional[int], Optional[int]]:
@@ -144,12 +147,12 @@ class MockNL2SQLEngine:
         """Resolves cohort, executes SQL, computes deltas, and formats Surface 2 A2UI payload."""
         if isinstance(query_or_params, str):
             params = self.parse_intent_to_cohort_params(query_or_params)
-            resolved_state = normalize_state(state) if state is not None else normalize_state(params.get("state"))
+            if state is not None:
+                params["state"] = normalize_state(state)
             if age_min is not None:
                 params["age_min"] = age_min
             if age_max is not None:
                 params["age_max"] = age_max
-            params["state"] = resolved_state
         else:
             params = {
                 "state": normalize_state(state) if state is not None else "FL",
@@ -160,9 +163,10 @@ class MockNL2SQLEngine:
             }
 
         sql, sql_params = self.build_sql_query(params)
-        records, _, values_array = self.db.execute_query(sql, tuple(sql_params))
+        rows, _ = self.db._fetch_rows(sql, tuple(sql_params))
+        values_array = [val for r in rows for val in r if val is not None]
         summary = self.db.summarize_cohort_records(
-            records,
+            rows,
             values_array,
             state=params.get("state"),
             age_min=params.get("age_min"),
@@ -172,14 +176,7 @@ class MockNL2SQLEngine:
         st = params.get("state") or "ALL"
         age_min_val = params.get("age_min")
         age_max_val = params.get("age_max")
-        if age_min_val is not None and age_max_val is not None:
-            age_label = f"Age {age_min_val}-{age_max_val}"
-        elif age_min_val is not None:
-            age_label = f"Age {age_min_val}+"
-        else:
-            age_label = "All Ages"
-
-        title = f"{st} Cohort ({age_label})"
+        title = f"{st} Cohort ({_format_age_label(age_min_val, age_max_val)})"
         top_zips = summary.get("top_zips")
         if not top_zips and st != "ALL":
             top_zips = self.db.get_top_zips_for_state(st, limit=2)
@@ -206,7 +203,7 @@ class MockNL2SQLEngine:
             "query_parsed": params,
             "generated_sql": sql.strip(),
             "summary": summary,
-            "total_records_matched": len(records),
+            "total_records_matched": len(rows),
             "values_array": values_array,
             "a2ui_messages": a2ui_messages,
             "a2ui_payload": format_a2ui_payload(a2ui_messages)

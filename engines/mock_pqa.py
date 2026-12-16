@@ -5,7 +5,7 @@ and evaluates signal viability against statistical quality bars.
 """
 
 import functools
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 CANDIDATE_LIBRARY: Dict[str, Dict[str, Any]] = {
     "air_pollution": {
@@ -32,6 +32,13 @@ CANDIDATE_LIBRARY: Dict[str, Dict[str, Any]] = {
 }
 
 
+KEYWORD_ROUTING_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("heat_vulnerability", ("heat", "thermal", "temperature", "summer", "cardiovascular", "renal")),
+    ("air_pollution", ("air", "pollution", "aqi", "pm25", "respiratory", "copd", "asthma")),
+    ("transit_barrier", ("transit", "transport", "access", "barrier", "desert", "mobility")),
+)
+
+
 class MockPQAEngine:
     """Intake engine for actuarial problem formulation and proxy candidate generation."""
 
@@ -41,15 +48,11 @@ class MockPQAEngine:
     def process_intake(self, problem_statement: str) -> Dict[str, Any]:
         """Analyzes an actuarial problem statement and proposes candidate proxies."""
         problem_lower = problem_statement.lower()
-
-        candidates: List[Dict[str, Any]] = []
-        if any(w in problem_lower for w in ["heat", "thermal", "temperature", "summer", "cardiovascular", "renal"]):
-            candidates.append(self.candidate_library["heat_vulnerability"])
-        if any(w in problem_lower for w in ["air", "pollution", "aqi", "pm25", "respiratory", "copd", "asthma"]):
-            candidates.append(self.candidate_library["air_pollution"])
-        if any(w in problem_lower for w in ["transit", "transport", "access", "barrier", "desert", "mobility"]):
-            candidates.append(self.candidate_library["transit_barrier"])
-
+        candidates: List[Dict[str, Any]] = [
+            self.candidate_library[key]
+            for key, keywords in KEYWORD_ROUTING_RULES
+            if any(word in problem_lower for word in keywords)
+        ]
         if not candidates:
             candidates = [
                 self.candidate_library["air_pollution"],

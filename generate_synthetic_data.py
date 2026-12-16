@@ -6,10 +6,12 @@ Calibrated to match exact specification metrics:
 - Florida 40-50 High-Pollution Cohort (33010, 33142): Median Cost ~$13,900, Mean HCC ~0.93, COPD ~14.2%
 """
 
+import itertools
 import json
 import math
 import os
 import random
+from typing import NamedTuple, Tuple
 import numpy as np
 
 SEED = 42
@@ -20,13 +22,46 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 
 FL_HOTSPOT_ZIPS = ("33010", "33142")
+_LOG_13900 = math.log(13900)
+_LOG_8750 = math.log(8750)
+
+
+class ProxyRanges(NamedTuple):
+    hcc: Tuple[float, float]
+    struct_barrier: Tuple[float, float]
+    aqi_proxy: Tuple[float, float]
+
 
 TIER_PROXY_RANGES = {
-    "high": ((1.40, 2.05), (0.65, 0.88), (0.72, 0.91)),
-    "med_high": ((1.05, 1.45), (0.45, 0.68), (0.50, 0.72)),
-    "moderate": ((0.80, 1.15), (0.30, 0.52), (0.35, 0.52)),
-    "low": ((0.30, 0.75), (0.10, 0.32), (0.12, 0.30)),
+    "high": ProxyRanges((1.40, 2.05), (0.65, 0.88), (0.72, 0.91)),
+    "med_high": ProxyRanges((1.05, 1.45), (0.45, 0.68), (0.50, 0.72)),
+    "moderate": ProxyRanges((0.80, 1.15), (0.30, 0.52), (0.35, 0.52)),
+    "low": ProxyRanges((0.30, 0.75), (0.10, 0.32), (0.12, 0.30)),
 }
+
+STATE_WEIGHTS = {
+    "FL": 0.16,
+    "CA": 0.14,
+    "TX": 0.12,
+    "OH": 0.10,
+    "GA": 0.07,
+    "NC": 0.07,
+    "AZ": 0.06,
+    "MI": 0.06,
+    "NY": 0.08,
+    "PA": 0.05,
+    "IL": 0.05,
+    "VT": 0.01,
+    "NH": 0.01,
+    "MN": 0.01,
+    "CO": 0.01,
+}
+_FL_TARGET_CONDITION_PROBS = (("copd", 0.142), ("diabetes", 0.11), ("hypertension", 0.20))
+_DEFAULT_CONDITION_PROBS = (("copd", 0.076), ("diabetes", 0.145), ("hypertension", 0.285))
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return low if value < low else (high if value > high else value)
 
 
 def _is_fl_target_cohort(state: str, age: int, zip_code: str) -> bool:
@@ -196,8 +231,7 @@ def generate_pdi_embedding(risk: float, aqi: float, pollen: float) -> list:
     vec[3] = (risk * aqi / 200.0) ** 0.5 + np.random.normal(0, 0.05)
     for i in range(4, 8):
         vec[i] = risk * np.random.uniform(0.4, 0.9) + np.random.normal(0, 0.05)
-    for i in range(8, 16):
-        vec[i] = np.random.normal(0, 0.2)
+    vec[8:16] = np.random.normal(0, 0.2, size=8)
     norm = np.linalg.norm(vec)
     if norm > 0:
         vec = vec / norm
@@ -211,7 +245,7 @@ def generate_geo_pdi_data():
 
     for state, cfg in STATE_CONFIG.items():
         fips = cfg["fips"]
-        hcc_range, struct_range, aqi_proxy_range = TIER_PROXY_RANGES[cfg["risk_tier"]]
+        ranges = TIER_PROXY_RANGES[cfg["risk_tier"]]
         for zip_code in cfg["zips"]:
             if zip_code in FL_HOTSPOT_ZIPS:
                 comp_risk = 0.88 if zip_code == "33010" else 0.89
@@ -228,9 +262,9 @@ def generate_geo_pdi_data():
                 pollen = round(random.uniform(*cfg["pollen_range"]), 2)
                 food_desert = round(random.uniform(*cfg["food_desert_range"]), 3)
                 transit_barrier = round(random.uniform(*cfg["transit_barrier_range"]), 3)
-                hcc_inefficiency = round(random.uniform(*hcc_range), 3)
-                struct_barrier = round(random.uniform(*struct_range), 3)
-                aqi_proxy = round(random.uniform(*aqi_proxy_range), 3)
+                hcc_inefficiency = round(random.uniform(*ranges.hcc), 3)
+                struct_barrier = round(random.uniform(*ranges.struct_barrier), 3)
+                aqi_proxy = round(random.uniform(*ranges.aqi_proxy), 3)
 
             pdi_embed = generate_pdi_embedding(comp_risk, aqi, pollen)
 
@@ -259,31 +293,13 @@ def generate_geo_pdi_data():
 
 def generate_members_data(geo_pdi_list=None, num_members=5000):
     """Generates 5,000 synthetic patient members calibrated to exact specs."""
-    state_weights = {
-        "FL": 0.16,
-        "CA": 0.14,
-        "TX": 0.12,
-        "OH": 0.10,
-        "GA": 0.07,
-        "NC": 0.07,
-        "AZ": 0.06,
-        "MI": 0.06,
-        "NY": 0.08,
-        "PA": 0.05,
-        "IL": 0.05,
-        "VT": 0.01,
-        "NH": 0.01,
-        "MN": 0.01,
-        "CO": 0.01
-    }
-
     members = []
-    states_list = list(state_weights.keys())
-    weights_list = [state_weights[s] for s in states_list]
+    states_list = list(STATE_WEIGHTS.keys())
+    cum_weights = list(itertools.accumulate(STATE_WEIGHTS.values()))
 
     for i in range(1, num_members + 1):
         member_id = f"MBR-{i:05d}"
-        state = random.choices(states_list, weights=weights_list, k=1)[0]
+        state = random.choices(states_list, cum_weights=cum_weights, k=1)[0]
         fips = STATE_CONFIG[state]["fips"]
 
         if state == "FL" and random.random() < 0.40:
@@ -296,28 +312,13 @@ def generate_members_data(geo_pdi_list=None, num_members=5000):
         if is_fl_hotspot_40_50:
             age = random.randint(40, 50)
         else:
-            age = int(np.clip(np.random.normal(52, 16), 18, 85))
+            age = int(_clamp(np.random.normal(52, 16), 18, 85))
 
         gender = random.choice(["M", "F"])
         in_fl_target = _is_fl_target_cohort(state, age, zip_code)
 
-        conditions = []
-        if in_fl_target:
-            # Exact 14.2% COPD probability for Florida target cohort
-            if random.random() < 0.142:
-                conditions.append("copd")
-            if random.random() < 0.11:
-                conditions.append("diabetes")
-            if random.random() < 0.20:
-                conditions.append("hypertension")
-        else:
-            if random.random() < 0.076:
-                conditions.append("copd")
-            if random.random() < 0.145:
-                conditions.append("diabetes")
-            if random.random() < 0.285:
-                conditions.append("hypertension")
-
+        cond_probs = _FL_TARGET_CONDITION_PROBS if in_fl_target else _DEFAULT_CONDITION_PROBS
+        conditions = [name for name, prob in cond_probs if random.random() < prob]
         if not conditions:
             conditions.append("none")
 
@@ -330,14 +331,13 @@ def generate_members_data(geo_pdi_list=None, num_members=5000):
             base_hcc += 0.15
 
         if in_fl_target:
-            hcc_score = round(float(np.clip(np.random.normal(0.93, 0.12), 0.60, 1.40)), 2)
+            hcc_score = round(_clamp(np.random.normal(0.93, 0.12), 0.60, 1.40), 2)
             # Cost distribution calibrated around median $13,900
-            mu = math.log(13900)
-            cost_val = float(np.random.lognormal(mu, 0.30))
+            cost_val = float(np.random.lognormal(_LOG_13900, 0.30))
         else:
-            hcc_score = round(float(np.clip(np.random.normal(base_hcc, 0.22), 0.35, 2.80)), 2)
+            hcc_score = round(_clamp(np.random.normal(base_hcc, 0.22), 0.35, 2.80), 2)
             # Baseline population cost calibrated around median $9,080
-            mu = math.log(8750) + (hcc_score - 1.10) * 0.40
+            mu = _LOG_8750 + (hcc_score - 1.10) * 0.40
             cost_val = float(np.random.lognormal(mu, 0.45))
 
         total_cost = round(cost_val, 2)
@@ -430,8 +430,8 @@ def main():
     print("Generating calibrated Population Health synthetic datasets...")
     os.makedirs(DATA_DIR, exist_ok=True)
     geo_pdi_list, proxies_list = generate_geo_pdi_data()
-    members_list = generate_members_data(geo_pdi_list, num_members=5000)
-    baseline_stats = generate_baseline_stats(members_list, geo_pdi_list)
+    members_list = generate_members_data(num_members=5000)
+    baseline_stats = generate_baseline_stats()
 
     datasets = [
         ("synthetic_geo_pdi.json", geo_pdi_list, "geo PDI records"),

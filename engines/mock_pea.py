@@ -59,75 +59,70 @@ class MockPEAEngine:
 
     def run_enrichment_pipeline(self, problem_statement: str = "Identify non-clinical ZIP-level drivers of cost not captured by HCC") -> Dict[str, Any]:
         """Runs S1-S3 enrichment pipeline and returns structured validation metrics."""
-        intake_res = self.pqa.process_intake(problem_statement)
+        intake = self.pqa.process_intake(problem_statement)
 
-        # S1 Validation: Semantic Similarity & Cluster Stability
-        s1_results = {
-            "gate": "S1",
-            "status": "PASS",
-            "silhouette_score": 0.72,
-            "cluster_coherence": 0.88,
-            "semantic_distance": 0.14
-        }
-
-        # S2 Validation: Actuarial Correlation with Unexplained Residual Cost
         s2_proxies = []
-        for candidate in intake_res["candidates"]:
-            cname = candidate["name"]
-            stats = PROXY_STAT_CATALOG.get(cname)
+        for candidate in intake["candidates"]:
+            candidate_name = candidate["name"]
+            stats = PROXY_STAT_CATALOG.get(candidate_name)
             if stats:
                 s2_proxies.append({
-                    "name": cname,
+                    "name": candidate_name,
                     "correlation_r": stats["correlation_r"],
                     "p_value": stats["p_value"],
                     "time_stability": stats["time_stability"],
                     "vif": stats["vif"],
                 })
 
+        if not s2_proxies:
+            raise ValueError("No cataloged proxy candidates matched intake results.")
+
+        s1_results = {
+            "gate": "S1",
+            "status": "PASS",
+            "silhouette_score": 0.72,
+            "cluster_coherence": 0.88,
+            "semantic_distance": 0.14,
+        }
         s2_results = {
             "gate": "S2",
             "status": "PASS",
             "proxies": s2_proxies,
             "combined_r2_gain_pct": 11.4,
-            "unexplained_variance_reduction_pct": 18.2
+            "unexplained_variance_reduction_pct": 18.2,
         }
-
-        # S3 Validation: Staging Readiness
         s3_results = {
             "gate": "S3",
             "status": "READY_FOR_COMMIT",
             "hitl_required": True,
-            "recommended_action": "APPROVE"
+            "recommended_action": "APPROVE",
         }
 
-        if not s2_proxies:
-            raise ValueError("No cataloged proxy candidates matched intake results.")
-
-        desc_by_name = {c["name"]: c.get("description", "") for c in intake_res["candidates"]}
-        p1 = s2_proxies[0]
-        p2 = s2_proxies[1] if len(s2_proxies) > 1 else s2_proxies[0]
+        desc_by_name = {c["name"]: c.get("description", "") for c in intake["candidates"]}
+        primary_proxy = s2_proxies[0]
+        secondary_proxy = s2_proxies[1] if len(s2_proxies) > 1 else s2_proxies[0]
 
         a2ui_messages = get_hitl_approval_surface(
             problem_statement=problem_statement,
-            proxy_1_name=p1["name"],
-            proxy_1_corr=p1["correlation_r"],
-            proxy_1_stability=p1["time_stability"],
-            proxy_2_name=p2["name"],
-            proxy_2_corr=p2["correlation_r"],
-            proxy_2_stability=p2["time_stability"],
+            proxy_1_name=primary_proxy["name"],
+            proxy_1_corr=primary_proxy["correlation_r"],
+            proxy_1_stability=primary_proxy["time_stability"],
+            proxy_2_name=secondary_proxy["name"],
+            proxy_2_corr=secondary_proxy["correlation_r"],
+            proxy_2_stability=secondary_proxy["time_stability"],
             r2_gain=s2_results["combined_r2_gain_pct"],
             silhouette_score=s1_results["silhouette_score"],
-            proxy_1_desc=desc_by_name.get(p1["name"]),
-            proxy_2_desc=desc_by_name.get(p2["name"]),
+            proxy_1_desc=desc_by_name.get(primary_proxy["name"]),
+            proxy_2_desc=desc_by_name.get(secondary_proxy["name"]),
         )
 
         return {
-            "intake": intake_res,
+            "intake": intake,
             "s1": s1_results,
             "s2": s2_results,
             "s3": s3_results,
             "a2ui_messages": a2ui_messages,
-            "a2ui_payload": format_a2ui_payload(a2ui_messages)
+            "a2ui_payload": format_a2ui_payload(a2ui_messages),
         }
 
     def commit_approval(self, proxy_names: List[str]) -> Dict[str, Any]:

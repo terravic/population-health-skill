@@ -12,6 +12,7 @@ import html as html_lib
 import http.server
 import json
 import os
+import stat
 import sys
 import urllib.parse
 
@@ -20,46 +21,60 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from engines.mock_database import get_database, normalize_state
-from engines.mock_nl2sql import get_nl2sql_engine
 from engines.mock_pie import get_pie_engine
 from engines.mock_pea import get_pea_engine
+from ui.web_theme import (
+    CHART_THEME_HELPER_JS,
+    DEFAULT_HOTSPOT_AGGS,
+    TAILWIND_CDN_HEAD,
+    THEME_HEAD_SCRIPT,
+    render_theme_controller_js,
+    render_theme_selector_css,
+    render_theme_selector_html,
+)
 
 PORT = 8088
 DEFAULT_HOST = "127.0.0.1"
 MAX_POST_BYTES = 65536
 ASSETS_ROOT = os.path.realpath(os.path.join(BASE_DIR, "assets"))
+_RISK_TIER_FILTERS = {
+    "high_pm25": {"min_aqi": 100.0},
+    "extreme": {"min_risk": 0.80},
+}
 
 
 def _delta_prefix(delta_pct: float) -> str:
     return "▲ +" if delta_pct >= 0 else "▼ "
 
-HTML_TEMPLATE = """<!DOCTYPE html>
-<html lang="en" class="light">
+
+def _parse_age_bounds(raw_min, raw_max, default_min: int = 40, default_max: int = 50):
+    """Parses and validates integer age bounds within 0..120 (rejecting booleans)."""
+    min_val = default_min if raw_min is None else raw_min
+    max_val = default_max if raw_max is None else raw_max
+    if isinstance(min_val, bool) or isinstance(max_val, bool):
+        raise ValueError("age_min and age_max must be valid integers")
+    try:
+        age_min = int(min_val)
+        age_max = int(max_val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("age_min and age_max must be valid integers") from exc
+    if age_min < 0 or age_max > 120 or age_min > age_max:
+        raise ValueError("age_min and age_max must be within 0..120 with age_min <= age_max")
+    return age_min, age_max
+
+
+HTML_TEMPLATE = (
+    """<!DOCTYPE html>
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Population Health — Executive Health Intelligence</title>
-  <!-- Tailwind CSS & Chart.js CDN -->
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          colors: {
-            brand: {
-              50: '#f0fdf4',
-              100: '#dcfce7',
-              500: '#22c55e',
-              600: '#16a34a',
-              700: '#15803d',
-            }
-          }
-        }
-      }
-    }
-  </script>
+"""
+    + THEME_HEAD_SCRIPT
+    + "\n"
+    + TAILWIND_CDN_HEAD
+    + """
   <style>
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -67,7 +82,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
     .light body { background-color: #f8fafc; color: #0f172a; }
     .dark body { background-color: #0b1329; color: #f8fafc; }
-    
+
     .card-base {
       transition: all 0.2s ease-in-out;
     }
@@ -153,11 +168,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       width: 100%;
       height: 280px;
     }
+
+"""
+    + render_theme_selector_css(selector_radius="0.5rem", btn_size="30px", btn_radius="0.375rem")
+    + """
   </style>
 </head>
 <body class="p-4 md:p-6 min-h-screen">
   <div class="max-w-7xl mx-auto space-y-6">
-    
+
     <!-- Top Header Banner -->
     <header class="card-base p-5 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-4">
       <div class="flex items-center gap-3.5">
@@ -166,7 +185,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
         <div>
           <div class="flex items-center gap-2.5">
-            <h1 class="text-xl font-bold tracking-tight light:text-slate-900 dark:text-white">Population Health Intelligence</h1>
+            <h1 class="text-xl font-bold tracking-tight text-slate-900 dark:text-white">Population Health Intelligence</h1>
             <span class="text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 font-semibold">
               Live Local Runtime
             </span>
@@ -176,7 +195,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           </p>
         </div>
       </div>
-      
+
       <!-- Right Header Actions: Navigation & Theme Toggle -->
       <div class="flex flex-wrap items-center gap-2" id="nav-tabs">
         <button data-surface="dashboard" onclick="loadSurface('dashboard', this)" class="nav-btn active px-3.5 py-2 text-xs font-semibold rounded-lg">
@@ -195,11 +214,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           Actuarial Staging
         </button>
 
-        <!-- Theme Toggle Button -->
-        <button onclick="toggleTheme()" id="theme-toggle-btn" class="p-2 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-medium flex items-center gap-1.5 ml-1" title="Toggle Light/Dark Mode">
-          <span id="theme-icon">🌙</span>
-          <span id="theme-label" class="hidden sm:inline">Dark</span>
-        </button>
+        <!-- Theme Selector (Light / Dark / System) -->
+"""
+    + render_theme_selector_html(extra_class="ml-1")
+    + """
       </div>
     </header>
 
@@ -229,33 +247,25 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
 
   <script>
-    let currentTheme = localStorage.getItem('theme') || 'light';
     let chartInstances = {};
 
-    function applyTheme(theme) {
-      currentTheme = theme;
-      localStorage.setItem('theme', theme);
-      if (theme === 'dark') {
-        document.documentElement.classList.add('dark');
-        document.documentElement.classList.remove('light');
-        document.getElementById('theme-icon').textContent = '☀️';
-        document.getElementById('theme-label').textContent = 'Light';
-      } else {
-        document.documentElement.classList.add('light');
-        document.documentElement.classList.remove('dark');
-        document.getElementById('theme-icon').textContent = '🌙';
-        document.getElementById('theme-label').textContent = 'Dark';
-      }
-      refreshActiveCharts();
-    }
-
-    function toggleTheme() {
-      applyTheme(currentTheme === 'light' ? 'dark' : 'light');
-    }
+"""
+    + render_theme_controller_js("refreshActiveCharts()")
+    + """
 
     function setText(id, value) {
       const el = document.getElementById(id);
       if (el) el.textContent = value;
+    }
+
+    function getFieldValue(id, fallback) {
+      const el = document.getElementById(id);
+      return el ? el.value : fallback;
+    }
+
+    function setFieldValue(id, value) {
+      const el = document.getElementById(id);
+      if (el) el.value = value;
     }
 
     function costBarColor(cost) {
@@ -339,11 +349,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
     }
 
-    async function applyDynamicFilter(skipTrendFetch = false) {
-      const state = document.getElementById('filter-state') ? document.getElementById('filter-state').value : 'FL';
-      const ageRange = document.getElementById('filter-age') ? document.getElementById('filter-age').value : '40-50';
-      const condition = document.getElementById('filter-condition') ? document.getElementById('filter-condition').value : '';
-      const riskTier = document.getElementById('filter-risk') ? document.getElementById('filter-risk').value : '';
+    async function applyDynamicFilter({ fetchTrends = true } = {}) {
+      const state = getFieldValue('filter-state', 'FL');
+      const ageRange = getFieldValue('filter-age', '40-50');
+      const condition = getFieldValue('filter-condition', '');
+      const riskTier = getFieldValue('filter-risk', '');
 
       const ageRanges = { '18-39': [18, 39], '40-50': [40, 50], '51-64': [51, 64], '65+': [65, 99] };
       const [ageMin, ageMax] = ageRanges[ageRange] || [18, 85];
@@ -367,41 +377,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       setText('badge-hcc-delta', `${hccPrefix}${s.hcc_delta_pct}%${paradoxNote}`);
 
       updateCohortComparisonChart(s);
-      if (!skipTrendFetch) {
+      if (fetchTrends) {
         updateLongitudinalTrendChart(state);
       }
     }
 
     function quickFilter(state, ageRange, condition) {
-      if (document.getElementById('filter-state')) document.getElementById('filter-state').value = state;
-      if (document.getElementById('filter-age')) document.getElementById('filter-age').value = ageRange;
-      if (document.getElementById('filter-condition')) document.getElementById('filter-condition').value = condition || '';
+      setFieldValue('filter-state', state);
+      setFieldValue('filter-age', ageRange);
+      setFieldValue('filter-condition', condition || '');
       applyDynamicFilter();
     }
 
-    function getChartThemeColors() {
-      const isDark = document.documentElement.classList.contains('dark');
-      return {
-        textColor: isDark ? '#cbd5e1' : '#475569',
-        gridColor: isDark ? '#1e293b' : '#f1f5f9',
-      };
-    }
+"""
+    + CHART_THEME_HELPER_JS
+    + """
 
     function refreshActiveCharts() {
-      const c = getChartThemeColors();
-      Object.values(chartInstances).forEach(chart => {
-        if (!chart || !chart.options) return;
-        if (chart.options.scales) {
-          Object.values(chart.options.scales).forEach(scale => {
-            if (scale.ticks) scale.ticks.color = c.textColor;
-            if (scale.grid) scale.grid.color = c.gridColor;
-          });
-        }
-        if (chart.options.plugins && chart.options.plugins.legend) {
-          chart.options.plugins.legend.labels.color = c.textColor;
-        }
-        chart.update();
-      });
+      applyThemeToCharts(Object.values(chartInstances));
     }
 
     async function initDashboardCharts() {
@@ -583,13 +576,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             datasets: [
               {
                 label: 'Target Cohort',
-                data: [124.65, 96, 16.7, 88],
+                data: [],
                 backgroundColor: '#ef4444',
                 borderRadius: 6
               },
               {
                 label: 'Baseline Population',
-                data: [90.8, 110, 8.2, 42],
+                data: [],
                 backgroundColor: '#3b82f6',
                 borderRadius: 6
               }
@@ -609,20 +602,26 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         });
       }
       if (document.getElementById('filter-state')) {
-        await applyDynamicFilter(true);
+        await applyDynamicFilter({ fetchTrends: false });
       }
     }
 
     function updateCohortComparisonChart(s) {
-      if (chartInstances['cohortCompChart']) {
-        chartInstances['cohortCompChart'].data.datasets[0].data = [
-          s.median_cost / 100,
-          s.mean_hcc * 100,
-          s.copd_prevalence * 100,
-          s.composite_risk * 100
-        ];
-        chartInstances['cohortCompChart'].update();
-      }
+      const chart = chartInstances['cohortCompChart'];
+      if (!chart) return;
+      chart.data.datasets[0].data = [
+        s.median_cost / 100,
+        s.mean_hcc * 100,
+        s.copd_prevalence * 100,
+        s.composite_risk * 100
+      ];
+      chart.data.datasets[1].data = [
+        s.baseline_cost / 100,
+        s.baseline_hcc * 100,
+        s.baseline_copd * 100,
+        s.baseline_risk * 100
+      ];
+      chart.update();
     }
 
     async function updateLongitudinalTrendChart(state) {
@@ -635,12 +634,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
     }
 
-    applyTheme(currentTheme);
+    initThemeControls();
     loadSurface('dashboard');
   </script>
 </body>
 </html>
 """
+)
+HTML_TEMPLATE_BYTES = HTML_TEMPLATE.encode("utf-8")
 
 
 ReusableThreadingHTTPServer = http.server.ThreadingHTTPServer
@@ -662,9 +663,6 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
     def _send_json(self, status_code: int, payload: dict):
         body = json.dumps(payload, allow_nan=False).encode("utf-8")
         self._send_bytes(status_code, "application/json; charset=utf-8", body)
-
-    def _send_html(self, status_code: int, content: str):
-        self._send_bytes(status_code, "text/html; charset=utf-8", content.encode("utf-8"))
 
     def do_HEAD(self):
         self.send_response(405)
@@ -710,20 +708,16 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
     def _handle_dispatch_outreach(self, body: dict):
         state = normalize_state(body.get("state")) or "FL"
         try:
-            age_min = int(body.get("age_min", 40))
-            age_max = int(body.get("age_max", 50))
-        except (TypeError, ValueError):
-            self._send_json(400, {"error": "age_min and age_max must be integers"})
+            age_min, age_max = _parse_age_bounds(body.get("age_min", 40), body.get("age_max", 50))
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
             return
-        if age_min < 0 or age_max < 0 or age_min > age_max:
-            self._send_json(400, {"error": "age_min and age_max must define a valid non-negative range"})
-            return
-        summary = get_database().get_cohort_summary(state=state, age_min=age_min, age_max=age_max)
+        cohort_n = get_database().get_cohort_count(state=state, age_min=age_min, age_max=age_max)
         self._send_json(200, {
             "status": "DISPATCHED",
             "state": state,
-            "cohort_n": summary["cohort_n"],
-            "message": f"Clinical outreach queued for {summary['cohort_n']:,} members in {state} (Age {age_min}-{age_max})."
+            "cohort_n": cohort_n,
+            "message": f"Clinical outreach queued for {cohort_n:,} members in {state} (Age {age_min}-{age_max})."
         })
 
     def do_POST(self):
@@ -752,13 +746,16 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
             return
 
         asset_file = os.path.realpath(os.path.join(ASSETS_ROOT, rel_name))
-        if not asset_file.startswith(ASSETS_ROOT + os.sep) or not os.path.isfile(asset_file):
+        if not asset_file.startswith(ASSETS_ROOT + os.sep):
             self._send_json(404, {"error": "Asset not found"})
             return
 
         try:
             with open(asset_file, "rb") as f:
                 st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    self._send_json(404, {"error": "Asset not found"})
+                    return
                 etag = f'W/"{st.st_mtime_ns}-{st.st_size}"'
                 if self.headers.get("If-None-Match") == etag:
                     self.send_response(304)
@@ -766,7 +763,7 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
                     self.end_headers()
                     return
                 data = f.read()
-        except (FileNotFoundError, IsADirectoryError):
+        except (FileNotFoundError, IsADirectoryError, PermissionError):
             self._send_json(404, {"error": "Asset not found"})
             return
 
@@ -775,36 +772,29 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
     def _handle_filter_cohort(self, query: dict):
         state = normalize_state(query.get("state", ["FL"])[0])
         try:
-            age_min = int(query.get("age_min", ["40"])[0])
-            age_max = int(query.get("age_max", ["50"])[0])
-        except ValueError:
-            self._send_json(400, {"error": "age_min and age_max must be valid integers"})
-            return
-
-        if age_min < 0 or age_max > 120 or age_min > age_max:
-            self._send_json(400, {"error": "age_min and age_max must be within 0..120 with age_min <= age_max"})
+            age_min, age_max = _parse_age_bounds(
+                query.get("age_min", ["40"])[0],
+                query.get("age_max", ["50"])[0],
+            )
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
             return
 
         condition = query.get("condition", [""])[0].strip() or None
         risk_tier = query.get("risk_tier", [""])[0].strip() or None
-
-        min_risk = None
-        min_aqi = None
-        if risk_tier == "high_pm25":
-            min_aqi = 100.0
-        elif risk_tier == "extreme":
-            min_risk = 0.80
-        elif risk_tier is not None:
-            self._send_json(400, {"error": f"Unsupported risk_tier: {risk_tier}"})
-            return
+        risk_kwargs = {}
+        if risk_tier is not None:
+            if risk_tier not in _RISK_TIER_FILTERS:
+                self._send_json(400, {"error": f"Unsupported risk_tier: {risk_tier}"})
+                return
+            risk_kwargs = _RISK_TIER_FILTERS[risk_tier]
 
         summary = get_database().get_cohort_summary(
             state=state,
             age_min=age_min,
             age_max=age_max,
             condition=condition,
-            min_risk=min_risk,
-            min_aqi=min_aqi,
+            **risk_kwargs,
         )
         self._send_json(200, {"summary": summary})
 
@@ -815,22 +805,21 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
 
         if chart_type == "state_comparison":
             states_agg = db.get_state_aggregates()
-            data = {
+            self._send_json(200, {
                 "states": [s["state"] for s in states_agg],
                 "costs": [s["median_cost"] for s in states_agg],
                 "risks": [s["mean_risk"] for s in states_agg],
                 "hccs": [s["mean_hcc"] for s in states_agg],
-                "copd_rates": [s["copd_rate"] for s in states_agg]
-            }
-        elif chart_type == "longitudinal_trend":
-            data = db.get_longitudinal_monthly_trends(state=state)
-        elif chart_type == "age_gradient":
-            data = db.get_age_gradient_data(state=state)
-        else:
-            self._send_json(400, {"error": f"Unknown chart type: {chart_type}"})
+                "copd_rates": [s["copd_rate"] for s in states_agg],
+            })
             return
-
-        self._send_json(200, data)
+        if chart_type == "longitudinal_trend":
+            self._send_json(200, db.get_longitudinal_monthly_trends(state=state))
+            return
+        if chart_type == "age_gradient":
+            self._send_json(200, db.get_age_gradient_data(state=state))
+            return
+        self._send_json(400, {"error": f"Unknown chart type: {chart_type}"})
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -838,7 +827,7 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
 
         if path in ("/", "/index.html"):
-            self._send_html(200, HTML_TEMPLATE)
+            self._send_bytes(200, "text/html; charset=utf-8", HTML_TEMPLATE_BYTES)
             return
 
         if path.startswith("/assets/"):
@@ -883,9 +872,9 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
         state_aggs = db.get_state_aggregates()
         total_lives = sum(int(r["count"]) for r in state_aggs)
         agg_map = {r["state"]: r for r in state_aggs}
-        fl_agg = agg_map.get("FL", {"mean_risk": 0.88, "mean_aqi": 135.5, "median_cost": 10796})
-        ca_agg = agg_map.get("CA", {"mean_risk": 0.82, "mean_aqi": 132.1, "median_cost": 8920})
-        tx_agg = agg_map.get("TX", {"mean_risk": 0.83, "mean_aqi": 114.1, "median_cost": 8783})
+        fl_agg = agg_map.get("FL", DEFAULT_HOTSPOT_AGGS["FL"])
+        ca_agg = agg_map.get("CA", DEFAULT_HOTSPOT_AGGS["CA"])
+        tx_agg = agg_map.get("TX", DEFAULT_HOTSPOT_AGGS["TX"])
         fl_zips = html_lib.escape(", ".join(fl_summary.get("top_zips") or ["33010", "33142"]))
 
         html = f"""
@@ -1573,13 +1562,14 @@ def main():
     server = ReusableThreadingHTTPServer((args.host, args.port), PopulationHealthPreviewHandler)
     print("\n================================================================================")
     print(f" Population Health Executive Intelligence App running at: http://{args.host}:{args.port}")
-    print(" Features: Crisp Modern Light Theme, Interactive Filters, Line & Bar Graphs")
+    print(" Features: Light/Dark/System Theme, Interactive Filters, Line & Bar Graphs")
     print(" Press Ctrl+C to stop.")
     print("================================================================================\n")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopping web preview server...")
+    finally:
         server.server_close()
 
 
