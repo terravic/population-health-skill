@@ -1315,6 +1315,7 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
         loading_val = summary["unpriced_liability"]
         fc = intv_res["fact_checking"]
         safe_st = html_lib.escape(st)
+        safe_st_js = html_lib.escape(json.dumps(st), quote=True)
         safe_pricing_action = html_lib.escape(intv_res["pricing_intervention"]["primary_action"])
         safe_clinical_action = html_lib.escape(intv_res["clinical_intervention"]["primary_action"])
         safe_margin = html_lib.escape(intv_res["pricing_intervention"]["margin_protection"])
@@ -1337,7 +1338,7 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
                 </div>
                 
                 <div class="flex flex-wrap gap-2">
-                  <button id="btn-dispatch-outreach" onclick="dispatchOutreach('{safe_st}', 40, 50)" class="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md shadow-blue-600/20 transition">
+                  <button id="btn-dispatch-outreach" onclick="dispatchOutreach({safe_st_js}, 40, 50)" class="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md shadow-blue-600/20 transition">
                     Dispatch Clinical Outreach
                   </button>
                   <button onclick="loadSurface('{back_surface}')" class="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold text-xs border border-slate-200 dark:border-slate-700 transition">

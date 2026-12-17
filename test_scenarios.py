@@ -22,6 +22,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import redirect_stdout
 from html.parser import HTMLParser
@@ -516,6 +517,27 @@ class TestPopulationHealthSkill(unittest.TestCase):
                 ca_intv_html = json.loads(raw)["html"]
                 self.assertIn("CA Cohort", ca_intv_html)
                 self.assertNotIn("Florida High-Risk Corridor", ca_intv_html)
+
+                # 6b. Interventions onclick attribute resists JS string breakout via state query param
+                injected_state = "FL',0,0);([]+[])[0]//"
+                encoded_state = urllib.parse.quote(injected_state, safe="")
+                code, _, raw = request(f"/api/surface?name=interventions&state={encoded_state}")
+                self.assertEqual(code, 200)
+                injected_html = json.loads(raw)["html"]
+                onclick_values = []
+
+                class _BtnParser(HTMLParser):
+                    def handle_starttag(self, tag, attrs):
+                        attr_map = dict(attrs)
+                        if attr_map.get("id") == "btn-dispatch-outreach":
+                            onclick_values.append(attr_map.get("onclick", ""))
+
+                _BtnParser().feed(injected_html)
+                self.assertEqual(len(onclick_values), 1)
+                self.assertEqual(
+                    onclick_values[0],
+                    f"dispatchOutreach({json.dumps(injected_state.upper())}, 40, 50)",
+                )
 
                 # 7. POST /api/commit_proxies and /api/dispatch_outreach
                 code, _, raw = request("/api/commit_proxies", method="POST", body=json.dumps({"proxies": []}).encode())
