@@ -11,6 +11,7 @@ import json
 import math
 import os
 import random
+import tempfile
 from typing import NamedTuple, Tuple
 import numpy as np
 
@@ -440,8 +441,18 @@ def main():
         ("synthetic_baseline_stats.json", baseline_stats, "baseline stats"),
     ]
     for filename, payload, label in datasets:
-        with open(os.path.join(DATA_DIR, filename), "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
+        target_path = os.path.join(DATA_DIR, filename)
+        fd, tmp_path = tempfile.mkstemp(dir=DATA_DIR, prefix=".tmp_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            os.replace(tmp_path, target_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
         print(f" Saved {len(payload)} {label} to data/{filename}")
 
     all_costs = [m["total_cost"] for m in members_list]

@@ -36,7 +36,7 @@ AGE_BRACKETS: Tuple[Tuple[str, int, int], ...] = (
     ("30–39", 30, 39),
     ("40–50", 40, 50),
     ("51–64", 51, 64),
-    ("65+", 65, 99),
+    ("65+", 65, 120),
 )
 _AGE_MIN_BOUND = AGE_BRACKETS[0][1]
 _AGE_MAX_BOUND = AGE_BRACKETS[-1][2]
@@ -181,13 +181,16 @@ class MockDatabase:
         self.conn.commit()
 
     def _load_json_dataset(self, filename: str) -> List[Dict[str, Any]]:
-        """Loads a required JSON dataset file with explicit UTF-8 encoding."""
+        """Loads a required JSON dataset file with explicit UTF-8 (BOM-tolerant) encoding."""
         path = os.path.join(self.data_dir, filename)
         try:
-            with open(path, encoding="utf-8") as f:
-                return json.load(f)
+            with open(path, encoding="utf-8-sig") as f:
+                data = json.load(f)
         except (FileNotFoundError, IsADirectoryError) as exc:
             raise FileNotFoundError(f"Required synthetic dataset not found: {path}") from exc
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            raise ValueError(f"Dataset must be a JSON array of objects: {path}")
+        return data
 
     def _load_datasets(self):
         """Loads JSON files from data directory into SQLite tables."""
@@ -375,9 +378,12 @@ class MockDatabase:
         if age_max is not None:
             conditions.append("age <= ?")
             params.append(age_max)
-        if condition:
-            conditions.append("LOWER(chronic_conditions) LIKE ?")
-            params.append(f"%{str(condition).strip().lower()}%")
+        if condition is not None:
+            cond_clean = str(condition).strip().lower()
+            if cond_clean:
+                escaped = cond_clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                conditions.append("LOWER(chronic_conditions) LIKE ? ESCAPE '\\'")
+                params.append(f"%{escaped}%")
         if min_risk is not None:
             conditions.append("composite_environmental_risk >= ?")
             params.append(min_risk)
@@ -851,8 +857,12 @@ class MockDatabase:
 
     def get_longitudinal_monthly_trends(self, state: Optional[str] = None) -> Dict[str, Any]:
         """Returns 12-month synthetic monthly claims cost and AQI trends."""
-        st = normalize_state(state) or "FL"
-        cohort_cost_curve, cohort_aqi_curve = MONTHLY_TREND_CURVES.get(st, DEFAULT_MONTHLY_CURVE)
+        st = normalize_state(state)
+        if st is None:
+            cohort_cost_curve = MONTHLY_TREND_BASELINE_COST
+            cohort_aqi_curve = MONTHLY_TREND_BASELINE_AQI
+        else:
+            cohort_cost_curve, cohort_aqi_curve = MONTHLY_TREND_CURVES.get(st, DEFAULT_MONTHLY_CURVE)
         return {
             "months": list(MONTHLY_TREND_MONTHS),
             "cohort_claims_cost": list(cohort_cost_curve),

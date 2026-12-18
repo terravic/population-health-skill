@@ -47,16 +47,21 @@ def _delta_prefix(delta_pct: float) -> str:
     return "▲ +" if delta_pct >= 0 else "▼ "
 
 
+def _reject_json_constant(token: str):
+    """Rejects non-standard JSON constants (NaN, Infinity, -Infinity) at HTTP ingress."""
+    raise ValueError(f"Invalid JSON constant: {token}")
+
+
 def _parse_age_bounds(raw_min, raw_max, default_min: int = 40, default_max: int = 50):
-    """Parses and validates integer age bounds within 0..120 (rejecting booleans)."""
+    """Parses and validates integer age bounds within 0..120 (rejecting booleans and floats)."""
     min_val = default_min if raw_min is None else raw_min
     max_val = default_max if raw_max is None else raw_max
-    if isinstance(min_val, bool) or isinstance(max_val, bool):
+    if isinstance(min_val, (bool, float)) or isinstance(max_val, (bool, float)):
         raise ValueError("age_min and age_max must be valid integers")
     try:
         age_min = int(min_val)
         age_max = int(max_val)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("age_min and age_max must be valid integers") from exc
     if age_min < 0 or age_max > 120 or age_min > age_max:
         raise ValueError("age_min and age_max must be within 0..120 with age_min <= age_max")
@@ -355,13 +360,15 @@ HTML_TEMPLATE = (
       const condition = getFieldValue('filter-condition', '');
       const riskTier = getFieldValue('filter-risk', '');
 
-      const ageRanges = { '18-39': [18, 39], '40-50': [40, 50], '51-64': [51, 64], '65+': [65, 99] };
-      const [ageMin, ageMax] = ageRanges[ageRange] || [18, 85];
+      const ageRanges = { '18-39': [18, 39], '40-50': [40, 50], '51-64': [51, 64], '65+': [65, 120] };
+      const [ageMin, ageMax] = ageRanges[ageRange] || [0, 120];
 
       const url = `/api/filter_cohort?state=${encodeURIComponent(state)}&age_min=${ageMin}&age_max=${ageMax}&condition=${encodeURIComponent(condition)}&risk_tier=${encodeURIComponent(riskTier)}`;
       const res = await fetch(url);
+      if (!res.ok) return;
       const data = await res.json();
       const s = data.summary;
+      if (!s) return;
 
       setText('kpi-cohort-n', s.cohort_n.toLocaleString() + ' Mbrs');
       setText('kpi-median-cost', '$' + Math.round(s.median_cost).toLocaleString());
@@ -378,14 +385,15 @@ HTML_TEMPLATE = (
 
       updateCohortComparisonChart(s);
       if (fetchTrends) {
-        updateLongitudinalTrendChart(state);
+        updateStateCharts(state);
       }
     }
 
-    function quickFilter(state, ageRange, condition) {
+    function quickFilter(state, ageRange, condition, riskTier = '') {
       setFieldValue('filter-state', state);
       setFieldValue('filter-age', ageRange);
       setFieldValue('filter-condition', condition || '');
+      setFieldValue('filter-risk', riskTier || '');
       applyDynamicFilter();
     }
 
@@ -399,7 +407,7 @@ HTML_TEMPLATE = (
 
     async function initDashboardCharts() {
       const ctx = document.getElementById('stateCostChart');
-      if (!ctx) return;
+      if (!ctx || typeof Chart === 'undefined') return;
 
       const res = await fetch('/api/chart_data?type=state_comparison');
       const data = await res.json();
@@ -452,6 +460,12 @@ HTML_TEMPLATE = (
     }
 
     async function initAnalyticsCharts() {
+      if (typeof Chart === 'undefined') {
+        if (document.getElementById('filter-state')) {
+          await applyDynamicFilter({ fetchTrends: false });
+        }
+        return;
+      }
       const tc = getChartThemeColors();
       const [trendData, ageData] = await Promise.all([
         fetch('/api/chart_data?type=longitudinal_trend&state=FL').then(r => r.json()),
@@ -624,14 +638,37 @@ HTML_TEMPLATE = (
       chart.update();
     }
 
-    async function updateLongitudinalTrendChart(state) {
+    async function updateStateCharts(state) {
+      const encodedState = encodeURIComponent(state);
+      const tasks = [];
       if (chartInstances['trendLineChart']) {
-        const res = await fetch(`/api/chart_data?type=longitudinal_trend&state=${state}`);
-        const data = await res.json();
-        chartInstances['trendLineChart'].data.datasets[0].data = data.cohort_claims_cost;
-        chartInstances['trendLineChart'].data.datasets[2].data = data.cohort_aqi;
-        chartInstances['trendLineChart'].update();
+        tasks.push(
+          fetch(`/api/chart_data?type=longitudinal_trend&state=${encodedState}`).then(async res => {
+            if (!res.ok) return;
+            const data = await res.json();
+            const chart = chartInstances['trendLineChart'];
+            if (!chart) return;
+            chart.data.datasets[0].data = data.cohort_claims_cost;
+            chart.data.datasets[2].data = data.cohort_aqi;
+            chart.update();
+          })
+        );
       }
+      if (chartInstances['ageGradientChart']) {
+        tasks.push(
+          fetch(`/api/chart_data?type=age_gradient&state=${encodedState}`).then(async res => {
+            if (!res.ok) return;
+            const data = await res.json();
+            const chart = chartInstances['ageGradientChart'];
+            if (!chart) return;
+            chart.data.datasets[0].label = `${state === 'ALL' ? 'National' : state} Cohort Cost ($)`;
+            chart.data.datasets[0].data = data.cohort_costs;
+            chart.data.datasets[1].data = data.baseline_costs;
+            chart.update();
+          })
+        );
+      }
+      await Promise.all(tasks);
     }
 
     initThemeControls();
@@ -677,14 +714,17 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(400, {"error": "Invalid Content-Length header"})
             return None
 
-        if content_length < 0 or content_length > MAX_POST_BYTES:
+        if content_length < 0:
+            self._send_json(400, {"error": "Invalid Content-Length header"})
+            return None
+        if content_length > MAX_POST_BYTES:
             self._send_json(413, {"error": "Payload too large"})
             return None
 
         raw_body = self.rfile.read(content_length) if content_length else b"{}"
         try:
-            body = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            body = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
             self._send_json(400, {"error": "Request body must be valid JSON"})
             return None
 
@@ -706,18 +746,23 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(200, result)
 
     def _handle_dispatch_outreach(self, body: dict):
-        state = normalize_state(body.get("state")) or "FL"
+        raw_state = body.get("state")
+        if raw_state is not None and not isinstance(raw_state, str):
+            self._send_json(400, {"error": "state must be a string"})
+            return
+        state = (raw_state.strip().upper() if isinstance(raw_state, str) else "") or "FL"
         try:
             age_min, age_max = _parse_age_bounds(body.get("age_min", 40), body.get("age_max", 50))
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})
             return
         cohort_n = get_database().get_cohort_count(state=state, age_min=age_min, age_max=age_max)
+        scope_label = "across all states" if state == "ALL" else f"in {state}"
         self._send_json(200, {
             "status": "DISPATCHED",
             "state": state,
             "cohort_n": cohort_n,
-            "message": f"Clinical outreach queued for {cohort_n:,} members in {state} (Age {age_min}-{age_max})."
+            "message": f"Clinical outreach queued for {cohort_n:,} members {scope_label} (Age {age_min}-{age_max})."
         })
 
     def do_POST(self):
@@ -763,7 +808,7 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
                     self.end_headers()
                     return
                 data = f.read()
-        except (FileNotFoundError, IsADirectoryError, PermissionError):
+        except OSError:
             self._send_json(404, {"error": "Asset not found"})
             return
 
@@ -1035,7 +1080,7 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
                 <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                   <!-- Selector 1: State -->
                   <div class="space-y-1.5">
-                    <label class="text-xs font-bold text-slate-700 dark:text-slate-300">State / Region</label>
+                    <label for="filter-state" class="text-xs font-bold text-slate-700 dark:text-slate-300">State / Region</label>
                     <select id="filter-state" onchange="applyDynamicFilter()" class="w-full text-xs font-semibold p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:outline-none">
                       <option value="FL" selected>Florida (FL) — High Risk 0.88</option>
                       <option value="CA">California (CA) — High Risk 0.82</option>
@@ -1058,7 +1103,7 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
 
                   <!-- Selector 2: Age Range -->
                   <div class="space-y-1.5">
-                    <label class="text-xs font-bold text-slate-700 dark:text-slate-300">Age Cohort Bracket</label>
+                    <label for="filter-age" class="text-xs font-bold text-slate-700 dark:text-slate-300">Age Cohort Bracket</label>
                     <select id="filter-age" onchange="applyDynamicFilter()" class="w-full text-xs font-semibold p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:outline-none">
                       <option value="40-50" selected>Age 40–50 (Target Paradox Group)</option>
                       <option value="18-39">Age 18–39 (Younger Cohort)</option>
@@ -1070,7 +1115,7 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
 
                   <!-- Selector 3: Chronic Condition -->
                   <div class="space-y-1.5">
-                    <label class="text-xs font-bold text-slate-700 dark:text-slate-300">Clinical Condition Focus</label>
+                    <label for="filter-condition" class="text-xs font-bold text-slate-700 dark:text-slate-300">Clinical Condition Focus</label>
                     <select id="filter-condition" onchange="applyDynamicFilter()" class="w-full text-xs font-semibold p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:outline-none">
                       <option value="" selected>All Patient Conditions</option>
                       <option value="copd">COPD / Chronic Respiratory</option>
@@ -1081,7 +1126,7 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
 
                   <!-- Selector 4: Risk Tier -->
                   <div class="space-y-1.5">
-                    <label class="text-xs font-bold text-slate-700 dark:text-slate-300">Environmental Exposure</label>
+                    <label for="filter-risk" class="text-xs font-bold text-slate-700 dark:text-slate-300">Environmental Exposure</label>
                     <select id="filter-risk" onchange="applyDynamicFilter()" class="w-full text-xs font-semibold p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:outline-none">
                       <option value="" selected>All Exposure Levels</option>
                       <option value="high_pm25">High PM2.5 AQI Exposure (&gt;100)</option>
@@ -1309,7 +1354,7 @@ class PopulationHealthPreviewHandler(http.server.BaseHTTPRequestHandler):
         return {"html": html}
 
     def _render_interventions_surface(self, state_param: str):
-        st = normalize_state(state_param) or "FL"
+        st = (state_param or "").strip().upper() or "FL"
         summary = get_database().get_cohort_summary(state=st, age_min=40, age_max=50)
         intv_res = get_pie_engine().generate_interventions(cohort_summary=summary, state=st, age_min=40, age_max=50)
         loading_val = summary["unpriced_liability"]
@@ -1559,10 +1604,13 @@ def main():
     parser.add_argument("--host", default=DEFAULT_HOST, help=f"Bind address (default: {DEFAULT_HOST})")
     parser.add_argument("--port", type=int, default=PORT, help=f"TCP port (default: {PORT})")
     args = parser.parse_args()
+    if not (0 <= args.port <= 65535):
+        parser.error(f"--port must be between 0 and 65535 (got {args.port})")
 
     server = ReusableThreadingHTTPServer((args.host, args.port), PopulationHealthPreviewHandler)
+    bound_host, bound_port = server.server_address[:2]
     print("\n================================================================================")
-    print(f" Population Health Executive Intelligence App running at: http://{args.host}:{args.port}")
+    print(f" Population Health Executive Intelligence App running at: http://{bound_host}:{bound_port}")
     print(" Features: Light/Dark/System Theme, Interactive Filters, Line & Bar Graphs")
     print(" Press Ctrl+C to stop.")
     print("================================================================================\n")

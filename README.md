@@ -82,7 +82,8 @@ population-health-skill/
     ├── templates_dashboard.py        # Executive Overview Dashboard (Surface 1)
     ├── templates_hitl_approval.py    # Data Scientist Staging & Approval Card (Surface 4)
     ├── templates_interventions.py    # Interventions Card & Fact-Checking (Surface 3)
-    └── vega_specs.py                 # Vega-Lite TopoJSON & comparative chart specifications
+    ├── vega_specs.py                 # Vega-Lite GeoJSON & comparative chart specifications
+    └── web_theme.py                  # Shared 3-way Light/Dark/System theme selector & Chart.js styling
 ```
 
 ---

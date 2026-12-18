@@ -302,10 +302,13 @@ def get_state_risk_data(data_dir: str = DATA_DIR):
     """Load state risk scores from synthetic_geo_pdi.json; fail closed on malformed JSON."""
     geo_path = os.path.join(data_dir, "synthetic_geo_pdi.json")
     try:
-        with open(geo_path, encoding="utf-8") as f:
+        with open(geo_path, encoding="utf-8-sig") as f:
             data = json.load(f)
     except FileNotFoundError:
         return DEFAULT_STATE_RISKS.copy()
+
+    if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+        raise ValueError(f"Expected JSON array of objects in {geo_path}")
 
     st_map = {}
     for item in data:
@@ -323,7 +326,7 @@ def render_us_risk_heatmap(output_path=None):
 
     geojson_path = os.path.join(DATA_DIR, "us-states.json")
     try:
-        with open(geojson_path, encoding="utf-8") as f:
+        with open(geojson_path, encoding="utf-8-sig") as f:
             geo_data = json.load(f)
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"Missing required geojson file: {geojson_path}") from exc

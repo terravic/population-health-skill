@@ -11,6 +11,7 @@ import html as html_lib
 import json
 import os
 import sys
+import tempfile
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
@@ -671,6 +672,7 @@ _CANVAS_SCRIPT_TEMPLATE = (
     }
 
     function renderCharts(activeState, costsByStateIdx, ageBuckets) {
+      if (typeof Chart === 'undefined') return;
       const { textColor, gridColor } = getChartThemeColors();
       const baseCost = DATA_STORE.baseline.total_cost;
 
@@ -822,7 +824,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
 
             <div class="space-y-3">
               <!-- Hot Spot 1 -->
-              <div onclick="drilldownCohort('FL', 40, 50)" class="cursor-pointer p-3.5 rounded-xl bg-red-50/70 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 space-y-1 hover:border-red-400 transition">
+              <button type="button" onclick="drilldownCohort('FL', 40, 50)" class="w-full text-left cursor-pointer p-3.5 rounded-xl bg-red-50/70 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 space-y-1 hover:border-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 transition">
                 <div class="flex justify-between items-center">
                   <span class="font-bold text-xs text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                     <span class="w-2 h-2 rounded-full bg-red-500"></span> Florida Coast (FL)
@@ -835,10 +837,10 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
                 <div class="text-[11px] font-bold text-red-700 dark:text-red-400 pt-0.5">
                   FL 40–50 Liability Gap: +${ctx.fl_loading:,.0f}/mbr
                 </div>
-              </div>
+              </button>
 
               <!-- Hot Spot 2 -->
-              <div onclick="drilldownCohort('CA', 40, 50)" class="cursor-pointer p-3.5 rounded-xl bg-orange-50/70 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-900/50 space-y-1 hover:border-orange-400 transition">
+              <button type="button" onclick="drilldownCohort('CA', 40, 50)" class="w-full text-left cursor-pointer p-3.5 rounded-xl bg-orange-50/70 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-900/50 space-y-1 hover:border-orange-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 transition">
                 <div class="flex justify-between items-center">
                   <span class="font-bold text-xs text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                     <span class="w-2 h-2 rounded-full bg-orange-500"></span> Central Valley (CA)
@@ -851,10 +853,10 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
                 <div class="text-[11px] font-bold text-orange-700 dark:text-orange-400 pt-0.5">
                   State Median Claims: ${ctx.ca_agg.get('median_cost', 8920):,.0f}/mbr
                 </div>
-              </div>
+              </button>
 
               <!-- Hot Spot 3 -->
-              <div onclick="drilldownCohort('TX', 40, 50)" class="cursor-pointer p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 space-y-1 hover:border-amber-400 transition">
+              <button type="button" onclick="drilldownCohort('TX', 40, 50)" class="w-full text-left cursor-pointer p-3.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 space-y-1 hover:border-amber-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 transition">
                 <div class="flex justify-between items-center">
                   <span class="font-bold text-xs text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                     <span class="w-2 h-2 rounded-full bg-amber-500"></span> Gulf Coast (TX)
@@ -867,7 +869,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
                 <div class="text-[11px] font-bold text-amber-700 dark:text-amber-400 pt-0.5">
                   State Median Claims: ${ctx.tx_agg.get('median_cost', 8783):,.0f}/mbr
                 </div>
-              </div>
+              </button>
             </div>
           </div>
 
@@ -908,7 +910,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
         <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
           <!-- State Filter -->
           <div>
-            <label class="block text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400 mb-1">State Selection</label>
+            <label for="filter-state" class="block text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400 mb-1">State Selection</label>
             <select id="filter-state" onchange="updateFilteredAnalytics()" class="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-medium text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500">
               <option value="ALL">All States (National)</option>
               <option value="FL">Florida (FL)</option>
@@ -931,7 +933,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
 
           <!-- Age Bracket Filter -->
           <div>
-            <label class="block text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400 mb-1">Age Bracket</label>
+            <label for="filter-age" class="block text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400 mb-1">Age Bracket</label>
             <select id="filter-age" onchange="updateFilteredAnalytics()" class="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-medium text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500">
               <option value="ALL">All Ages (18–85+)</option>
               <option value="18-39">Young Adults (18–39)</option>
@@ -943,7 +945,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
 
           <!-- Chronic Condition Focus -->
           <div>
-            <label class="block text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400 mb-1">Condition Focus</label>
+            <label for="filter-condition" class="block text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400 mb-1">Condition Focus</label>
             <select id="filter-condition" onchange="updateFilteredAnalytics()" class="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-medium text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500">
               <option value="ALL">All Patient Profiles</option>
               <option value="COPD">COPD / Chronic Respiratory</option>
@@ -954,7 +956,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
 
           <!-- Environmental Exposure Tier -->
           <div>
-            <label class="block text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400 mb-1">Environmental Risk Tier</label>
+            <label for="filter-risk" class="block text-[11px] font-bold uppercase text-slate-500 dark:text-slate-400 mb-1">Environmental Risk Tier</label>
             <select id="filter-risk" onchange="updateFilteredAnalytics()" class="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-medium text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500">
               <option value="ALL">All Risk Tiers</option>
               <option value="HIGH">Top Quartile (High Risk: &gt; 0.75)</option>
@@ -1099,25 +1101,25 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
         <div class="card-base p-5 rounded-2xl space-y-2 border-l-4 border-l-red-500">
           <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Median Incurred Claims</div>
           <div id="dd-cost-val" class="text-2xl font-black text-red-600 dark:text-red-400">${ctx.fl_summary['median_cost']:,.0f}</div>
-          <div id="dd-cost-sub" class="text-xs text-slate-500">Baseline: ${ctx.base_cost:,.0f} | <span class="font-bold text-red-600">&Delta; +{ctx.fl_summary['cost_delta_pct']:.1f}%</span></div>
+          <div id="dd-cost-sub" class="text-xs text-slate-500">Baseline: ${ctx.base_cost:,.0f} | <span class="font-bold text-red-600">&Delta; {ctx.fl_summary['cost_delta_pct']:+.1f}%</span></div>
         </div>
 
         <div class="card-base p-5 rounded-2xl space-y-2 border-l-4 border-l-emerald-500">
           <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">CMS-HCC Clinical Score</div>
           <div id="dd-hcc-val" class="text-2xl font-black text-emerald-600 dark:text-emerald-400">{ctx.fl_summary['mean_hcc']:.2f}</div>
-          <div id="dd-hcc-sub" class="text-xs text-slate-500">Baseline: {ctx.base_hcc:.2f} | <span class="font-bold text-emerald-600">&Delta; {ctx.fl_summary['hcc_delta_pct']:.1f}%</span></div>
+          <div id="dd-hcc-sub" class="text-xs text-slate-500">Baseline: {ctx.base_hcc:.2f} | <span class="font-bold text-emerald-600">&Delta; {ctx.fl_summary['hcc_delta_pct']:+.1f}%</span></div>
         </div>
 
         <div class="card-base p-5 rounded-2xl space-y-2 border-l-4 border-l-red-500">
           <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">COPD Disease Prevalence</div>
           <div id="dd-copd-val" class="text-2xl font-black text-red-600 dark:text-red-400">{ctx.fl_summary['copd_prevalence']*100:.1f}%</div>
-          <div id="dd-copd-sub" class="text-xs text-slate-500">Baseline: {ctx.base_copd*100:.1f}% | <span class="font-bold text-red-600">&Delta; +{ctx.fl_summary['copd_delta_pct']:.1f}%</span></div>
+          <div id="dd-copd-sub" class="text-xs text-slate-500">Baseline: {ctx.base_copd*100:.1f}% | <span class="font-bold text-red-600">&Delta; {ctx.fl_summary['copd_delta_pct']:+.1f}%</span></div>
         </div>
 
         <div class="card-base p-5 rounded-2xl space-y-2 border-l-4 border-l-purple-500">
           <div class="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Environmental Risk Index</div>
           <div id="dd-env-val" class="text-2xl font-black text-purple-600 dark:text-purple-400">{ctx.fl_summary['composite_risk']:.2f}</div>
-          <div id="dd-env-sub" class="text-xs text-slate-500">Ref Benchmark: {ctx.base_risk:.2f} | <span class="font-bold text-purple-600">&Delta; +{ctx.fl_summary['risk_delta_pct']:.1f}%</span></div>
+          <div id="dd-env-sub" class="text-xs text-slate-500">Ref Benchmark: {ctx.base_risk:.2f} | <span class="font-bold text-purple-600">&Delta; {ctx.fl_summary['risk_delta_pct']:+.1f}%</span></div>
         </div>
       </div>
 
@@ -1391,9 +1393,25 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
     return html
 
 
+def _write_text_atomic(target_path: str, content: str) -> None:
+    """Atomically writes UTF-8 text via a closed sibling temp file (Windows-safe)."""
+    target_dir = os.path.dirname(os.path.abspath(target_path))
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=".tmp_", suffix=".html")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 if __name__ == "__main__":
     out_file = os.path.join(BASE_DIR, "ui", "population_health_canvas.html")
     html_content = generate_canvas_html()
-    with open(out_file, "w", encoding="utf-8") as f:
-        f.write(html_content)
+    _write_text_atomic(out_file, html_content)
     print(f"Generated standalone Canvas HTML application: {out_file} ({len(html_content):,} bytes)")

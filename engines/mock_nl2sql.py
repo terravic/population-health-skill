@@ -37,10 +37,10 @@ _FULL_STATE_RE = re.compile(
 )
 _UPPER_CODE_RE = re.compile(r"\b(" + "|".join(ALL_STATE_CODES) + r")\b")
 _PREP_CODE_RE = re.compile(
-    r"\b(?:in|from|for|state)\s+(" + "|".join(c.lower() for c in ALL_STATE_CODES) + r")\b"
+    r"\b(?:in|from|for|state)\s+(" + "|".join(c.lower() for c in ALL_STATE_CODES) + r")\b(?!-)"
 )
 _LOWER_CODE_RE = re.compile(
-    r"\b(" + "|".join(c.lower() for c in ALL_STATE_CODES if c.lower() not in AMBIGUOUS_LOWERCASE_CODES) + r")\b"
+    r"(?<!-)\b(" + "|".join(c.lower() for c in ALL_STATE_CODES if c.lower() not in AMBIGUOUS_LOWERCASE_CODES) + r")\b(?!-)"
 )
 _AGE_RANGE_RE = re.compile(r"(?:age|aged|ages)\s*(?:between\s*)?(\d{1,2})\s*(?:-|to|and)\s*(\d{1,2})")
 _POLLUTION_KEYWORDS = ("pollution", "hot spot", "hotspot", "high risk", "unpriced", "aqi")
@@ -74,6 +74,8 @@ def _format_age_label(age_min: Optional[int], age_max: Optional[int]) -> str:
         return f"Age {age_min}-{age_max}"
     if age_min is not None:
         return f"Age {age_min}+"
+    if age_max is not None:
+        return f"Age <={age_max}"
     return "All Ages"
 
 
@@ -104,20 +106,13 @@ class MockNL2SQLEngine:
     def __init__(self, db: Optional[MockDatabase] = None):
         self.db = db if db is not None else get_database()
 
-    def parse_intent_to_cohort_params(self, natural_language_query: str) -> Dict[str, Any]:
-        """Extracts cohort filters (state, age range, condition, risk) from natural language."""
+    def _extract_cohort_params(self, natural_language_query: str) -> Dict[str, Any]:
+        """Extracts raw cohort filters from natural language without applying demo defaults."""
         q = natural_language_query.lower()
         state = _extract_state(natural_language_query, q)
         age_min, age_max = _extract_age_range(q)
         condition = _extract_condition(q)
         high_pollution_only = any(w in q for w in _POLLUTION_KEYWORDS)
-
-        # Default fallback for demo only when neither state nor age was detected
-        if not state and age_min is None:
-            state = "FL"
-            age_min = 40
-            age_max = 50
-
         return {
             "state": state,
             "age_min": age_min,
@@ -125,6 +120,22 @@ class MockNL2SQLEngine:
             "condition": condition,
             "high_pollution_only": high_pollution_only,
         }
+
+    def parse_intent_to_cohort_params(self, natural_language_query: str) -> Dict[str, Any]:
+        """Extracts cohort filters (state, age range, condition, risk) from natural language."""
+        params = self._extract_cohort_params(natural_language_query)
+        # Default fallback for demo only when no filter dimension was detected
+        if (
+            not params["state"]
+            and params["age_min"] is None
+            and params["age_max"] is None
+            and not params["condition"]
+            and not params["high_pollution_only"]
+        ):
+            params["state"] = "FL"
+            params["age_min"] = 40
+            params["age_max"] = 50
+        return params
 
     def build_sql_query(self, params: Dict[str, Any]) -> Tuple[str, List[Any]]:
         """Constructs parameterized SQL against V_combined."""
@@ -146,7 +157,12 @@ class MockNL2SQLEngine:
     ) -> Dict[str, Any]:
         """Resolves cohort, executes SQL, computes deltas, and formats Surface 2 A2UI payload."""
         if isinstance(query_or_params, str):
-            params = self.parse_intent_to_cohort_params(query_or_params)
+            has_explicit_override = state is not None or age_min is not None or age_max is not None
+            params = (
+                self._extract_cohort_params(query_or_params)
+                if has_explicit_override
+                else self.parse_intent_to_cohort_params(query_or_params)
+            )
             if state is not None:
                 params["state"] = normalize_state(state)
             if age_min is not None:

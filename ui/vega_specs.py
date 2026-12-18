@@ -17,7 +17,7 @@ DATA_DIR = os.path.join(BASE_DIR, "data")
 @functools.lru_cache(maxsize=1)
 def _read_us_states_geojson_text() -> str:
     path = os.path.join(DATA_DIR, "us-states.json")
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         return f.read()
 
 

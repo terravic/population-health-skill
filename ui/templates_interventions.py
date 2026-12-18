@@ -46,6 +46,7 @@ def get_actionable_interventions_surface(
     total_claims_count: Optional[int] = None,
     fact_check_status: str = "PASS",
     fact_check_match_rate: str = "100%",
+    grounding_score: Optional[float] = None,
     state: str = "FL",
     age_min: Optional[int] = 40,
     age_max: Optional[int] = 50,
@@ -66,6 +67,11 @@ def get_actionable_interventions_surface(
 
     fc_icon_name = "check" if fact_check_status == "PASS" else "warning"
     fc_label = "PASSED" if fact_check_status == "PASS" else "FAILED"
+    resolved_grounding = (
+        float(grounding_score)
+        if grounding_score is not None
+        else (5.0 if fact_check_status == "PASS" else 2.0)
+    )
     back_context: Dict[str, Any] = {"state": norm_state}
     if age_min is not None:
         back_context["age_min"] = age_min
@@ -180,7 +186,7 @@ def get_actionable_interventions_surface(
         make_row("ar_row", ["ar_score_1", "ar_score_2", "ar_score_3", "ar_score_4"], distribution="spaceEvenly"),
         make_column("ar_score_1", ["ar_s1_lbl", "ar_s1_val"]),
         make_text("ar_s1_lbl", "Grounding", usage_hint="caption"),
-        make_text("ar_s1_val", "5.0 / 5.0", usage_hint="h3"),
+        make_text("ar_s1_val", f"{resolved_grounding:.1f} / 5.0", usage_hint="h3"),
         make_column("ar_score_2", ["ar_s2_lbl", "ar_s2_val"]),
         make_text("ar_s2_lbl", "Clinical Safety", usage_hint="caption"),
         make_text("ar_s2_val", "5.0 / 5.0", usage_hint="h3"),

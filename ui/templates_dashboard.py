@@ -94,7 +94,7 @@ def get_executive_dashboard_surface(
         make_text("hotspots_title", "Identified High-Liability Regional Corridors", usage_hint="h3"),
         make_text(
             "hotspot_1",
-            "🔴 Florida Coast (FL): High particulate pollution & storm exposure (Risk: 0.88 | FL 40-50 Gap: +$3,385/mbr)",
+            f"🔴 Florida Coast (FL): High particulate pollution & storm exposure (Risk: 0.88 | FL 40-50 Gap: {unpriced_gap})",
             usage_hint="body"
         ),
         make_text(

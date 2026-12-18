@@ -450,11 +450,13 @@ class TestPopulationHealthSkill(unittest.TestCase):
         thread.start()
         base_url = f"http://127.0.0.1:{port}"
 
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
         def request(path: str, method: str = "GET", body: bytes = None):
             headers = {"Content-Type": "application/json"} if body is not None else {}
             req = urllib.request.Request(base_url + path, data=body, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                with opener.open(req, timeout=5) as resp:
                     return resp.status, dict(resp.headers), resp.read()
             except urllib.error.HTTPError as err:
                 return err.code, dict(err.headers), err.read()
@@ -569,6 +571,59 @@ class TestPopulationHealthSkill(unittest.TestCase):
                     body=json.dumps({"state": "FL", "age_min": True, "age_max": 50}).encode(),
                 )
                 self.assertEqual(code, 400)
+
+                # 8. Strict POST validation: reject float age, non-RFC JSON Infinity/NaN, non-string state; preserve ALL
+                code, _, _ = request(
+                    "/api/dispatch_outreach",
+                    method="POST",
+                    body=json.dumps({"state": "FL", "age_min": 40.5, "age_max": 50}).encode(),
+                )
+                self.assertEqual(code, 400)
+
+                code, _, _ = request(
+                    "/api/dispatch_outreach",
+                    method="POST",
+                    body=b'{"state": "FL", "age_min": Infinity, "age_max": 50}',
+                )
+                self.assertEqual(code, 400)
+
+                code, _, _ = request(
+                    "/api/dispatch_outreach",
+                    method="POST",
+                    body=json.dumps({"state": 123, "age_min": 40, "age_max": 50}).encode(),
+                )
+                self.assertEqual(code, 400)
+
+                code, _, raw = request(
+                    "/api/dispatch_outreach",
+                    method="POST",
+                    body=json.dumps({"state": "ALL", "age_min": 40, "age_max": 50}).encode(),
+                )
+                self.assertEqual(code, 200)
+                all_outreach = json.loads(raw)
+                self.assertEqual(all_outreach["state"], "ALL")
+                self.assertEqual(
+                    all_outreach["cohort_n"],
+                    self.db.get_cohort_count(state="ALL", age_min=40, age_max=50),
+                )
+
+                code, _, raw = request("/api/surface?name=interventions&state=ALL")
+                self.assertEqual(code, 200)
+                self.assertIn("ALL Cohort", json.loads(raw)["html"])
+
+                code, _, raw = request("/api/chart_data?type=longitudinal_trend&state=ALL")
+                self.assertEqual(code, 200)
+                all_trend = json.loads(raw)
+                self.assertEqual(all_trend["cohort_claims_cost"], all_trend["baseline_claims_cost"])
+
+                code, _, _ = request("/assets/" + ("a" * 400) + ".png")
+                self.assertEqual(code, 404)
+
+                code, _, raw = request("/api/surface?name=analytics")
+                self.assertEqual(code, 200)
+                analytics_html = json.loads(raw)["html"]
+                for fid in ("filter-state", "filter-age", "filter-condition", "filter-risk"):
+                    self.assertIn(f'for="{fid}"', analytics_html)
             finally:
                 server.shutdown()
                 server.server_close()
@@ -669,6 +724,98 @@ class TestPopulationHealthSkill(unittest.TestCase):
                     self.assertTrue(btn["has_svg"], f"{btn_id} missing inline <svg> in {label}")
                     visible_text = "".join(btn["visible_text"]).strip()
                     self.assertEqual(visible_text, "", f"Unexpected visible text in {btn_id}: {visible_text!r}")
+
+    def test_21_p1_p2_parity_boundaries_and_accessibility_regressions(self):
+        """Regression tests for ALL trends, NL2SQL fallback/hyphen, PIE bounds/grounding, BOM/LIKE, single-proxy HITL, and a11y."""
+        from ui.a2ui_catalog import format_a2ui_payload
+
+        # 1. ALL longitudinal trend uses national baseline ($9,080/yr), not Florida hotspot curve
+        all_trend = self.db.get_longitudinal_monthly_trends("ALL")
+        fl_trend = self.db.get_longitudinal_monthly_trends("FL")
+        self.assertEqual(sum(all_trend["cohort_claims_cost"]), 9080)
+        self.assertNotEqual(all_trend["cohort_claims_cost"], fl_trend["cohort_claims_cost"])
+
+        # 2. NL2SQL does not leak FL 40-50 fallback into condition/explicit-state queries or match "co-pay"
+        copd_all = self.nl2sql.parse_intent_to_cohort_params("Show me COPD patients")
+        self.assertIsNone(copd_all["state"])
+        self.assertIsNone(copd_all["age_min"])
+        self.assertEqual(copd_all["condition"], "copd")
+
+        ca_all = self.nl2sql.resolve_cohort("Show me all members", state="CA")
+        self.assertEqual(ca_all["query_parsed"]["state"], "CA")
+        self.assertIsNone(ca_all["query_parsed"]["age_min"])
+        self.assertIsNone(ca_all["query_parsed"]["age_max"])
+
+        copay = self.nl2sql.parse_intent_to_cohort_params("Show high costs for co-pay members")
+        self.assertNotEqual(copay["state"], "CO")
+
+        # 3. PIE inherits summary age bounds, fails closed on invalid target_loading, syncs Grounding on FAIL
+        ca_summary = self.db.get_cohort_summary(state="CA", age_min=None, age_max=None)
+        ca_intv = self.pie.generate_interventions(cohort_summary=ca_summary)
+        self.assertEqual(ca_intv["cohort_id"], "CA_ALL")
+        self.assertEqual(ca_intv["age_range"], "ALL")
+
+        for bad_loading in (-100.0, float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                self.pie.generate_interventions(cohort_summary=ca_summary, target_loading=bad_loading)
+
+        mismatch = self.pie.generate_interventions(cohort_summary=ca_summary, target_loading=9999.0)
+        self.assertEqual(mismatch["fact_checking"]["status"], "FAIL")
+        self.assertEqual(mismatch["autorater"]["grounding"], 2.0)
+        comp_by_id = {
+            c["id"]: c["component"] for c in mismatch["a2ui_messages"][1]["surfaceUpdate"]["components"]
+        }
+        self.assertEqual(comp_by_id["ar_s1_val"]["Text"]["text"]["literalString"], "2.0 / 5.0")
+
+        # 4. SQL LIKE wildcards in condition are escaped (cannot match '["none"]' rows)
+        wildcard_summary = self.db.get_cohort_summary(state="FL", age_min=40, age_max=50, condition="%")
+        self.assertEqual(wildcard_summary["cohort_n"], 0)
+
+        # 5. UTF-8 BOM datasets load cleanly; non-list JSON fails closed with ValueError
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with open(os.path.join(tmp_dir, "synthetic_geo_pdi.json"), "w", encoding="utf-8-sig") as f:
+                json.dump([{"state": "FL", "composite_environmental_risk": 0.9}], f)
+            self.assertAlmostEqual(get_state_risk_data(data_dir=tmp_dir)["FL"], 0.9)
+
+            with open(os.path.join(tmp_dir, "synthetic_geo_pdi.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            with self.assertRaises(ValueError):
+                get_state_risk_data(data_dir=tmp_dir)
+
+        # 6. Single-candidate PEA enrichment does not duplicate proxy_1 as proxy_2; PQA recognizes "PM2.5"
+        heat_enrich = self.pea.run_enrichment_pipeline("Evaluate urban heat wave cardiovascular mortality drivers")
+        heat_comp_ids = {c["id"] for c in heat_enrich["a2ui_messages"][1]["surfaceUpdate"]["components"]}
+        self.assertNotIn("proxy_row_2", heat_comp_ids)
+        approve_btn = next(
+            c for c in heat_enrich["a2ui_messages"][1]["surfaceUpdate"]["components"] if c["id"] == "btn_approve"
+        )
+        proxies_ctx = next(
+            e["value"]["literalString"]
+            for e in approve_btn["component"]["Button"]["action"]["context"]
+            if e["key"] == "proxies"
+        )
+        self.assertEqual(json.loads(proxies_ctx), ["Urban_Heat_Island_Vulnerability_Proxy"])
+
+        pm_intake = self.pqa.process_intake("Evaluate PM2.5 mortality drivers")
+        self.assertIn("PDI_AQI_PM25_Proxy", [c["name"] for c in pm_intake["candidates"]])
+
+        # 7. format_a2ui_payload rejects NaN; dashboard hotspot_1 syncs unpriced_gap
+        with self.assertRaises(ValueError):
+            format_a2ui_payload([{"val": float("nan")}])
+        dash_msgs = get_executive_dashboard_surface(unpriced_gap="+$4,500/mbr")
+        dash_by_id = {c["id"]: c["component"] for c in dash_msgs[1]["surfaceUpdate"]["components"]}
+        self.assertIn("+$4,500/mbr", dash_by_id["hotspot_1"]["Text"]["text"]["literalString"])
+
+        # 8. Canvas accessibility & offline CDN guards; Web Preview updates ageGradientChart & resets filter-risk
+        canvas_html = generate_canvas_html(db=self.db)
+        self.assertNotIn('<div onclick="drilldownCohort(', canvas_html)
+        self.assertIn('<button type="button" onclick="drilldownCohort(\'FL\', 40, 50)"', canvas_html)
+        for fid in ("filter-state", "filter-age", "filter-condition", "filter-risk"):
+            self.assertIn(f'for="{fid}"', canvas_html)
+        self.assertIn("typeof tailwind !== 'undefined'", canvas_html)
+        self.assertIn("typeof Chart === 'undefined'", canvas_html)
+        self.assertIn("updateStateCharts(state)", serve_web_preview.HTML_TEMPLATE)
+        self.assertIn("setFieldValue('filter-risk'", serve_web_preview.HTML_TEMPLATE)
 
 
 if __name__ == "__main__":

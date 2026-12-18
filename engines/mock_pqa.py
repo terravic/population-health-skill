@@ -34,7 +34,7 @@ CANDIDATE_LIBRARY: Dict[str, Dict[str, Any]] = {
 
 KEYWORD_ROUTING_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("heat_vulnerability", ("heat", "thermal", "temperature", "summer", "cardiovascular", "renal")),
-    ("air_pollution", ("air", "pollution", "aqi", "pm25", "respiratory", "copd", "asthma")),
+    ("air_pollution", ("air", "pollution", "aqi", "pm25", "pm2.5", "respiratory", "copd", "asthma")),
     ("transit_barrier", ("transit", "transport", "access", "barrier", "desert", "mobility")),
 )
 
@@ -49,14 +49,14 @@ class MockPQAEngine:
         """Analyzes an actuarial problem statement and proposes candidate proxies."""
         problem_lower = problem_statement.lower()
         candidates: List[Dict[str, Any]] = [
-            self.candidate_library[key]
+            dict(self.candidate_library[key])
             for key, keywords in KEYWORD_ROUTING_RULES
             if any(word in problem_lower for word in keywords)
         ]
         if not candidates:
             candidates = [
-                self.candidate_library["air_pollution"],
-                self.candidate_library["transit_barrier"],
+                dict(self.candidate_library["air_pollution"]),
+                dict(self.candidate_library["transit_barrier"]),
             ]
 
         return {

@@ -105,7 +105,7 @@ The Canvas application provides:
 - **Interactive Chart.js Visualizations**: 12-month longitudinal seasonal trend line graph, state-by-state cost comparison bar chart, and age gradient divergence paradox curve.
 - **Client-Side Filter Engine**: Live slicing across 15 states, age brackets (18–39, 40–50, 51–64, 65+), chronic condition focus (COPD, Diabetes), and risk tiers.
 - **Dual-Persona Interventions & HITL Staging**: Live fact-checking badges and interactive proxy approval buttons.
-- **Theme Control**: Instant Light / Slate Dark theme toggle.
+- **Theme Control**: Icon-only 3-way Light / Dark / System theme selector (syncs with OS `prefers-color-scheme`).
 
 ### Mode B: A2UI v0.8 Declarative Envelopes (A2UI Harnesses Only)
 When interacting with a specialized harness equipped with an A2UI v0.8 client-side parser, emit structured `<a2ui-json>` message envelopes:

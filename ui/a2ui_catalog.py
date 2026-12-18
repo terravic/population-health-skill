@@ -262,5 +262,5 @@ def make_list_template(
 
 def format_a2ui_payload(messages: List[Dict[str, Any]]) -> str:
     """Formats an array of A2UI messages wrapped in <a2ui-json> tags."""
-    json_str = json.dumps(messages, indent=2, ensure_ascii=True)
+    json_str = json.dumps(messages, indent=2, ensure_ascii=True, allow_nan=False)
     return f"<a2ui-json>\n{json_str}\n</a2ui-json>"

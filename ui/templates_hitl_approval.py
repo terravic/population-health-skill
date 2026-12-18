@@ -24,7 +24,7 @@ def get_hitl_approval_surface(
     proxy_1_name: str = "PDI_AQI_PM25_Proxy",
     proxy_1_corr: float = 0.33,
     proxy_1_stability: float = 0.89,
-    proxy_2_name: str = "Structural_Transit_Barrier_Proxy",
+    proxy_2_name: Optional[str] = "Structural_Transit_Barrier_Proxy",
     proxy_2_corr: float = 0.31,
     proxy_2_stability: float = 0.86,
     r2_gain: float = 11.4,
@@ -35,6 +35,28 @@ def get_hitl_approval_surface(
     """Builds A2UI v0.8 message array for Surface 4 (Actuarial HITL Approval Card)."""
     surface_id = "actuarial-hitl-approval"
     root_id = "hitl_root"
+
+    has_second = bool(proxy_2_name)
+    staged_proxies = [proxy_1_name, proxy_2_name] if has_second else [proxy_1_name]
+    eval_children = ["eval_title", "proxy_row_1", "proxy_row_2"] if has_second else ["eval_title", "proxy_row_1"]
+    proxy_2_components: List[Dict[str, Any]] = (
+        [
+            make_row("proxy_row_2", ["p2_name_col", "p2_stats_col"], distribution="spaceBetween"),
+            make_column("p2_name_col", ["p2_title", "p2_desc"]),
+            make_text("p2_title", f"2. {proxy_2_name}", usage_hint="body"),
+            make_text("p2_desc", proxy_2_desc or "Public transit desert & geographic care access impedance", usage_hint="caption"),
+            make_column("p2_stats_col", ["p2_corr_txt", "p2_stab_txt"]),
+            make_text("p2_corr_txt", f"Correlation r = {proxy_2_corr:.2f} (p < 0.001)", usage_hint="callout"),
+            make_text("p2_stab_txt", f"Time Stability: {proxy_2_stability*100:.0f}%", usage_hint="caption"),
+        ]
+        if has_second
+        else []
+    )
+    qg_summary_text = (
+        "Actuarial Bar: Both candidate proxies significantly reduce unexplained cost variance without introducing collinearity with existing clinical variables."
+        if has_second
+        else "Actuarial Bar: The candidate proxy significantly reduces unexplained cost variance without introducing collinearity with existing clinical variables."
+    )
 
     components = [
         # Root Layout
@@ -68,7 +90,7 @@ def get_hitl_approval_surface(
 
         # Proxy Evaluation Card
         make_card("proxy_eval_card", "eval_col", elevation=2),
-        make_column("eval_col", ["eval_title", "proxy_row_1", "proxy_row_2"]),
+        make_column("eval_col", eval_children),
         make_text("eval_title", "Candidate Actuarial Proxies Evaluated", usage_hint="h3"),
 
         # Proxy 1 Row
@@ -80,14 +102,8 @@ def get_hitl_approval_surface(
         make_text("p1_corr_txt", f"Correlation r = {proxy_1_corr:.2f} (p < 0.001)", usage_hint="callout"),
         make_text("p1_stab_txt", f"Time Stability: {proxy_1_stability*100:.0f}%", usage_hint="caption"),
 
-        # Proxy 2 Row
-        make_row("proxy_row_2", ["p2_name_col", "p2_stats_col"], distribution="spaceBetween"),
-        make_column("p2_name_col", ["p2_title", "p2_desc"]),
-        make_text("p2_title", f"2. {proxy_2_name}", usage_hint="body"),
-        make_text("p2_desc", proxy_2_desc or "Public transit desert & geographic care access impedance", usage_hint="caption"),
-        make_column("p2_stats_col", ["p2_corr_txt", "p2_stab_txt"]),
-        make_text("p2_corr_txt", f"Correlation r = {proxy_2_corr:.2f} (p < 0.001)", usage_hint="callout"),
-        make_text("p2_stab_txt", f"Time Stability: {proxy_2_stability*100:.0f}%", usage_hint="caption"),
+        # Optional Proxy 2 Row
+        *proxy_2_components,
 
         # Quality Gates Card (S1-S3)
         make_card("quality_gates_card", "qg_col", elevation=1),
@@ -105,7 +121,7 @@ def get_hitl_approval_surface(
         make_text("qg_s3_val", "READY FOR COMMIT", usage_hint="callout"),
         make_text(
             "qg_summary",
-            "Actuarial Bar: Both candidate proxies significantly reduce unexplained cost variance without introducing collinearity with existing clinical variables.",
+            qg_summary_text,
             usage_hint="caption"
         ),
 
@@ -120,7 +136,7 @@ def get_hitl_approval_surface(
             "Approve & Commit Proxies to V_combined",
             action_name="approve_proxy_staging",
             action_context={
-                "proxies": [proxy_1_name, proxy_2_name],
+                "proxies": staged_proxies,
                 "target_view": "V_combined",
                 "status": "APPROVED"
             },
@@ -132,7 +148,7 @@ def get_hitl_approval_surface(
             "Reject Candidate",
             action_name="reject_proxy_staging",
             action_context={
-                "proxies": [proxy_1_name, proxy_2_name],
+                "proxies": staged_proxies,
                 "status": "REJECTED"
             },
         ),
