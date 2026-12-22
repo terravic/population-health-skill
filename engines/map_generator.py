@@ -6,13 +6,16 @@ Generates:
 2. assets/regional_hotspots.png: 4-panel regional zoom chart (FL, CA, TX, OH)
 """
 
+from __future__ import annotations
+
 import functools
 import json
 import os
 from statistics import mean
-from typing import Dict, List, NamedTuple, Tuple
+from typing import TYPE_CHECKING, Dict, List, NamedTuple, Tuple
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
@@ -44,7 +47,7 @@ DEFAULT_STATE_RISKS = {
     "HI": 0.21, "AK": 0.19, "VT": 0.18, "PR": 0.30
 }
 
-# Explicit label offsets for small northeastern states to avoid overlap
+# Explicit (lon, lat) label coordinates for small northeastern states and irregular/coastal shapes whose mean centroids fall off-center.
 STATE_LABEL_CUSTOM = {
     "NJ": (-73.8, 40.0),
     "MD": (-75.5, 38.3),
@@ -120,7 +123,12 @@ REGIONAL_HOTSPOT_PANELS = (
         "color": "#fb923c",
     },
 )
-REGIONAL_METRIC_SCALES = np.array([160.0, 5.0, 1.0, 2.5], dtype=float)
+REGIONAL_METRIC_SCALES: Dict[str, float] = {
+    "AQI PM2.5": 160.0,
+    "Pollen UPI": 5.0,
+    "Transit Barrier": 1.0,
+    "HCC Inefficiency": 2.5,
+}
 
 # Color ramp: Yellow -> Orange -> Red -> Deep Crimson
 COLOR_RAMP = [
@@ -144,14 +152,15 @@ def _get_pyplot():
 
 @functools.lru_cache(maxsize=1)
 def _get_heatmap_tools():
-    """Lazily imports heatmap-specific matplotlib objects and caches the risk colormap."""
+    """Lazily imports heatmap-specific matplotlib/numpy objects and caches the risk colormap."""
     plt = _get_pyplot()
     import matplotlib
     import matplotlib.colors as mcolors
     from matplotlib.collections import PolyCollection
+    import numpy as np
 
     cmap = mcolors.LinearSegmentedColormap.from_list("population_health_geo_risk", COLOR_RAMP)
-    return matplotlib, plt, PolyCollection, mcolors, cmap
+    return matplotlib, plt, PolyCollection, mcolors, cmap, np
 
 
 def _extract_polygons(geometry: Dict) -> List:
@@ -165,7 +174,7 @@ def _extract_polygons(geometry: Dict) -> List:
     return []
 
 
-def _transform_inset_ring(code: str, ring) -> np.ndarray:
+def _transform_inset_ring(code: str, ring, np) -> np.ndarray:
     """Converts a polygon ring to a float ndarray and shifts AK/HI into map insets."""
     pts = np.asarray(ring, dtype=float)
     transform = INSET_TRANSFORMS.get(code)
@@ -175,7 +184,7 @@ def _transform_inset_ring(code: str, ring) -> np.ndarray:
     return pts
 
 
-def _draw_state_polygons(ax, geo_data, state_risks, cmap, PolyCollection) -> Dict[str, Tuple[float, float]]:
+def _draw_state_polygons(ax, geo_data, state_risks, cmap, PolyCollection, np) -> Dict[str, Tuple[float, float]]:
     """Draws all US state polygons via batched PolyCollections and returns label centroids."""
     base_verts, base_colors = [], []
     hotspot_verts, hotspot_colors = [], []
@@ -184,6 +193,9 @@ def _draw_state_polygons(ax, geo_data, state_risks, cmap, PolyCollection) -> Dic
     for feature in geo_data["features"]:
         code = STATE_NAME_TO_CODE.get(feature["properties"]["name"], "")
         if code == "PR":
+            continue
+        polys = _extract_polygons(feature["geometry"])
+        if not polys:
             continue
 
         color = cmap(state_risks.get(code, DEFAULT_STATE_RISK))
@@ -194,23 +206,20 @@ def _draw_state_polygons(ax, geo_data, state_risks, cmap, PolyCollection) -> Dic
         need_centroid = bool(code) and code not in STATE_LABEL_CUSTOM
         coord_sum = np.zeros(2, dtype=float)
         coord_count = 0
-        has_polys = False
 
-        for poly in _extract_polygons(feature["geometry"]):
-            pts = _transform_inset_ring(code, poly[0])
+        for poly in polys:
+            pts = _transform_inset_ring(code, poly[0], np)
             target_verts.append(pts)
             target_colors.append(color)
-            has_polys = True
             if need_centroid and len(pts):
                 coord_sum += pts.sum(axis=0)
                 coord_count += len(pts)
 
-        if has_polys and code:
-            if code in STATE_LABEL_CUSTOM:
-                state_centroids[code] = STATE_LABEL_CUSTOM[code]
-            elif coord_count:
-                cx, cy = coord_sum / coord_count
-                state_centroids[code] = (float(cx), float(cy))
+        if code in STATE_LABEL_CUSTOM:
+            state_centroids[code] = STATE_LABEL_CUSTOM[code]
+        elif code and coord_count:
+            cx, cy = coord_sum / coord_count
+            state_centroids[code] = (float(cx), float(cy))
 
     if base_verts:
         ax.add_collection(PolyCollection(
@@ -318,7 +327,7 @@ def get_state_risk_data(data_dir: str = DATA_DIR):
 
 def render_us_risk_heatmap(output_path=None):
     """Renders a true geographic US Risk Heat Map using geographic state polygons."""
-    matplotlib, plt, PolyCollection, mcolors, cmap = _get_heatmap_tools()
+    matplotlib, plt, PolyCollection, mcolors, cmap, np = _get_heatmap_tools()
 
     if output_path is None:
         output_path = os.path.join(ASSETS_DIR, "us_risk_heatmap.png")
@@ -336,7 +345,7 @@ def render_us_risk_heatmap(output_path=None):
     fig, ax = plt.subplots(figsize=(15, 9), facecolor="#0b1120")
     try:
         ax.set_facecolor("#0b1120")
-        state_centroids = _draw_state_polygons(ax, geo_data, state_risks, cmap, PolyCollection)
+        state_centroids = _draw_state_polygons(ax, geo_data, state_risks, cmap, PolyCollection, np)
         _draw_state_labels(ax, state_centroids, state_risks)
         _draw_hotspot_callouts(ax, state_centroids)
 
@@ -385,7 +394,7 @@ def render_regional_hotspots(output_path=None):
             ax.set_facecolor("#1e293b")
             keys = list(item["metrics"].keys())
             values = list(item["metrics"].values())
-            norm_vals = np.asarray(values, dtype=float) / REGIONAL_METRIC_SCALES
+            norm_vals = [val / REGIONAL_METRIC_SCALES[key] for key, val in item["metrics"].items()]
 
             bars = ax.barh(
                 keys, norm_vals, color=item["color"], alpha=0.85,

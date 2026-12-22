@@ -8,7 +8,7 @@ import functools
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from engines.mock_database import MockDatabase, get_database, normalize_state
-from ui.a2ui_catalog import format_a2ui_payload
+from ui.a2ui_catalog import format_a2ui_payload, format_age_parts
 from ui.templates_cohort import get_cohort_comparison_surface
 
 FULL_STATE_NAMES: Dict[str, str] = {
@@ -67,16 +67,6 @@ def _extract_state(raw_query: str, lower_query: str) -> Optional[str]:
         return lower_match.group(1).upper()
 
     return None
-
-
-def _format_age_label(age_min: Optional[int], age_max: Optional[int]) -> str:
-    if age_min is not None and age_max is not None:
-        return f"Age {age_min}-{age_max}"
-    if age_min is not None:
-        return f"Age {age_min}+"
-    if age_max is not None:
-        return f"Age <={age_max}"
-    return "All Ages"
 
 
 def _extract_age_range(lower_query: str) -> Tuple[Optional[int], Optional[int]]:
@@ -179,7 +169,7 @@ class MockNL2SQLEngine:
             }
 
         sql, sql_params = self.build_sql_query(params)
-        rows, _ = self.db._fetch_rows(sql, tuple(sql_params))
+        rows = self.db.fetch_tuples(sql, tuple(sql_params))
         values_array = [val for r in rows for val in r if val is not None]
         summary = self.db.summarize_cohort_records(
             rows,
@@ -192,7 +182,7 @@ class MockNL2SQLEngine:
         st = params.get("state") or "ALL"
         age_min_val = params.get("age_min")
         age_max_val = params.get("age_max")
-        title = f"{st} Cohort ({_format_age_label(age_min_val, age_max_val)})"
+        title = f"{st} Cohort ({format_age_parts(age_min_val, age_max_val)[2]})"
         top_zips = summary.get("top_zips")
         if not top_zips and st != "ALL":
             top_zips = self.db.get_top_zips_for_state(st, limit=2)

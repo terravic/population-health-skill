@@ -32,35 +32,29 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+import generate_synthetic_data
 import run_demo
 import serve_web_preview
-from engines.map_generator import get_state_risk_data
+from engines.map_generator import (
+    get_state_risk_data,
+    render_regional_hotspots,
+    render_us_risk_heatmap,
+)
 from engines.mock_database import MockDatabase
 from engines.mock_nl2sql import MockNL2SQLEngine
 from engines.mock_pea import MockPEAEngine
 from engines.mock_pie import MockPIEEngine
 from engines.mock_pqa import MockPQAEngine
 from ui import generate_canvas_html
-from ui.a2ui_catalog import make_button
+from ui.a2ui_catalog import make_button, make_divider, make_list_template
 from ui.templates_cohort import get_cohort_comparison_surface
 from ui.templates_dashboard import get_executive_dashboard_surface, render_dashboard_a2ui
+from ui.templates_interventions import get_actionable_interventions_surface
 from ui.vega_specs import (
     get_cohort_comparison_vega_spec,
     get_cost_vs_hcc_scatter_spec,
     get_us_choropleth_vega_spec,
 )
-
-
-def _clone_database(template_db: MockDatabase) -> MockDatabase:
-    """Clones an initialized in-memory MockDatabase via SQLite backup for fast isolated tests."""
-    clone = MockDatabase.__new__(MockDatabase)
-    clone.data_dir = template_db.data_dir
-    clone._lock = threading.RLock()
-    clone.conn = sqlite3.connect(":memory:", check_same_thread=False)
-    clone.conn.row_factory = sqlite3.Row
-    with template_db._lock:
-        template_db.conn.backup(clone.conn)
-    return clone
 
 
 class _ThemeSelectorParser(HTMLParser):
@@ -108,18 +102,18 @@ class TestPopulationHealthSkill(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls._template_db.conn.close()
+        cls._template_db.close()
 
     def setUp(self):
         # Isolated per-test database clone prevents cross-test state pollution without reparsing JSON
-        self.db = _clone_database(self._template_db)
+        self.db = self._template_db.clone()
         self.pqa = MockPQAEngine()
         self.pea = MockPEAEngine(db=self.db, pqa=self.pqa)
         self.nl2sql = MockNL2SQLEngine(db=self.db)
         self.pie = MockPIEEngine(db=self.db)
 
     def tearDown(self):
-        self.db.conn.close()
+        self.db.close()
 
     def test_01_synthetic_data_files_exist_and_valid(self):
         """Verify synthetic datasets exist and have expected record counts."""
@@ -816,6 +810,146 @@ class TestPopulationHealthSkill(unittest.TestCase):
         self.assertIn("typeof Chart === 'undefined'", canvas_html)
         self.assertIn("updateStateCharts(state)", serve_web_preview.HTML_TEMPLATE)
         self.assertIn("setFieldValue('filter-risk'", serve_web_preview.HTML_TEMPLATE)
+
+    def test_22_database_cohort_records_lifecycle_security_and_compat(self):
+        """Verify tuple/Row/dict cohort summary parity, order_by allowlist, DB lifecycle, avg_cost, and compact members."""
+        # 1. summarize_cohort_records() parity across tuple, sqlite3.Row, and dict inputs
+        sql, params = self.db.build_cohort_query(state="FL", age_min=40, age_max=50, order_by="total_cost DESC")
+        tuple_rows = self.db.fetch_tuples(sql, tuple(params))
+        sqlite_rows, cols = self.db.fetch_rows(sql, tuple(params))
+        dict_rows = [dict(zip(cols, r)) for r in sqlite_rows]
+
+        sum_tuple = self.db.summarize_cohort_records(tuple_rows, None, "FL", 40, 50)
+        sum_row = self.db.summarize_cohort_records(sqlite_rows, None, "FL", 40, 50)
+        sum_dict = self.db.summarize_cohort_records(dict_rows, None, "FL", 40, 50)
+        self.assertEqual(sum_tuple, sum_row)
+        self.assertEqual(sum_tuple, sum_dict)
+
+        # Wrong-width tuple input (e.g. SELECT * FROM V_combined) must fail closed
+        star_tuples = self.db.fetch_tuples("SELECT * FROM V_combined LIMIT 3;")
+        with self.assertRaises(ValueError):
+            self.db.summarize_cohort_records(star_tuples, None, "FL", 40, 50)
+
+        # 2. build_cohort_query() order_by allowlist accepts valid clauses and rejects SQL injection
+        sql_asc, _ = self.db.build_cohort_query(state="FL", order_by="age")
+        self.assertIn("ORDER BY age ASC", sql_asc)
+        sql_mixed, _ = self.db.build_cohort_query(state="FL", order_by="hcc_score desc")
+        self.assertIn("ORDER BY hcc_score DESC", sql_mixed)
+        for bad_order in (
+            "total_cost DESC; DROP TABLE members",
+            "total_cost DESC UNION SELECT 1",
+            "unknown_col ASC",
+            "age SIDEWAYS",
+            "",
+            "   ",
+            123,
+        ):
+            with self.assertRaises(ValueError, msg=f"order_by={bad_order!r} should be rejected"):
+                self.db.build_cohort_query(state="FL", order_by=bad_order)
+
+        # 3. get_state_aggregates() retains avg_cost (float or None) and get_compact_members() matches snapshot
+        aggs = self.db.get_state_aggregates()
+        fl_agg = next(r for r in aggs if r["state"] == "FL")
+        self.assertIn("avg_cost", fl_agg)
+        self.assertIsInstance(fl_agg["avg_cost"], float)
+        self.assertGreater(fl_agg["avg_cost"], 0.0)
+
+        with self.db._lock:
+            self.db.conn.execute(
+                "INSERT INTO members VALUES ('MBR-NULLCOST', 45, 'F', 'QQ', '98', '00001', '[\"none\"]', 1.0, NULL);"
+            )
+            self.db.conn.commit()
+        qq_agg = next(r for r in self.db.get_state_aggregates() if r["state"] == "QQ")
+        self.assertIsNone(qq_agg["avg_cost"])
+
+        self.assertEqual(self.db.get_compact_members(), self.db.get_canvas_snapshot()["compact_members"])
+
+        # 4. Context manager lifecycle and clone() cleanup on backup failure
+        with MockDatabase() as managed_db:
+            self.assertEqual(managed_db.get_cohort_count(), 5000)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            managed_db.get_cohort_count()
+
+        created_conns = []
+        real_connect = sqlite3.connect
+
+        def _tracking_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            created_conns.append(conn)
+            return conn
+
+        with patch("engines.mock_database.sqlite3.connect", side_effect=_tracking_connect):
+            with self.assertRaises(sqlite3.ProgrammingError):
+                managed_db.clone()
+        self.assertEqual(len(created_conns), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            created_conns[0].execute("SELECT 1;")
+
+    def test_23_map_rendering_smoke_and_api_compatibility(self):
+        """Verify map rendering paths, A2UI catalog builders, one-sided age bounds, and synthetic data signatures."""
+        # 1. Smoke test refactored map rendering functions into a temporary directory
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            heatmap_path = os.path.join(tmp_dir, "heatmap.png")
+            hotspots_path = os.path.join(tmp_dir, "hotspots.png")
+            with redirect_stdout(io.StringIO()):
+                out_heat = render_us_risk_heatmap(output_path=heatmap_path)
+                out_hot = render_regional_hotspots(output_path=hotspots_path)
+            self.assertEqual(out_heat, heatmap_path)
+            self.assertEqual(out_hot, hotspots_path)
+            for path in (heatmap_path, hotspots_path):
+                self.assertTrue(os.path.isfile(path))
+                self.assertGreater(os.path.getsize(path), 10000)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(4), b"\x89PNG")
+
+        # 2. Restored A2UI BasicCatalog builders make_divider() and make_list_template()
+        divider = make_divider("div_1")
+        self.assertEqual(divider, {"id": "div_1", "component": {"Divider": {}}})
+        lst = make_list_template("list_1", "item_tpl", "/rows")
+        self.assertEqual(
+            lst,
+            {
+                "id": "list_1",
+                "component": {
+                    "List": {
+                        "children": {
+                            "template": {
+                                "componentId": "item_tpl",
+                                "dataBinding": "/rows",
+                            }
+                        }
+                    }
+                },
+            },
+        )
+
+        # 3. Consistent cohort_id for one-sided age bounds across Surface 2, Surface 3, and PIE
+        for age_min, age_max, expected_id in (
+            (40, None, "FL_40_plus"),
+            (None, 50, "FL_upto_50"),
+        ):
+            s2 = get_cohort_comparison_surface(state="FL", age_min=age_min, age_max=age_max)
+            s2_btn = next(c for c in s2[1]["surfaceUpdate"]["components"] if c["id"] == "btn_gen_intervention")
+            s2_ctx = {e["key"]: e["value"] for e in s2_btn["component"]["Button"]["action"]["context"]}
+            self.assertEqual(s2_ctx["cohort_id"], {"literalString": expected_id})
+
+            s3 = get_actionable_interventions_surface(state="FL", age_min=age_min, age_max=age_max)
+            s3_btn = next(c for c in s3[1]["surfaceUpdate"]["components"] if c["id"] == "btn_dispatch")
+            s3_ctx = {e["key"]: e["value"] for e in s3_btn["component"]["Button"]["action"]["context"]}
+            self.assertEqual(s3_ctx["cohort_id"], {"literalString": expected_id})
+
+            pie_res = self.pie.generate_interventions(state="FL", age_min=age_min, age_max=age_max)
+            self.assertEqual(pie_res["cohort_id"], expected_id)
+
+        # 4. Backwards-compatible generate_synthetic_data signatures (positional & keyword)
+        members_pos = generate_synthetic_data.generate_members_data([], 5)
+        members_kw = generate_synthetic_data.generate_members_data(geo_pdi_list=[], num_members=5)
+        self.assertEqual(len(members_pos), 5)
+        self.assertEqual(len(members_kw), 5)
+        baseline_pos = generate_synthetic_data.generate_baseline_stats([], [])
+        baseline_kw = generate_synthetic_data.generate_baseline_stats(members=[], geo_pdi_list=[])
+        self.assertEqual(baseline_pos, baseline_kw)
+        self.assertGreaterEqual(len(baseline_pos), 4)
 
 
 if __name__ == "__main__":

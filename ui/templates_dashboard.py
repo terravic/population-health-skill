@@ -15,6 +15,7 @@ from ui.a2ui_catalog import (
     make_row,
     make_card,
     make_labeled_button,
+    make_stat_tile,
     make_image,
     format_a2ui_payload,
 )
@@ -58,18 +59,10 @@ def get_executive_dashboard_surface(
         # KPI Container Card
         make_card("kpi_card", "kpi_row", elevation=2),
         make_row("kpi_row", ["kpi_lives", "kpi_cost", "kpi_hcc", "kpi_liability"], distribution="spaceEvenly"),
-        make_column("kpi_lives", ["kpi_lives_title", "kpi_lives_val"]),
-        make_text("kpi_lives_title", "Monitored Population", usage_hint="caption"),
-        make_text("kpi_lives_val", f"{total_lives:,} Lives", usage_hint="h3"),
-        make_column("kpi_cost", ["kpi_cost_title", "kpi_cost_val"]),
-        make_text("kpi_cost_title", "Baseline Median Cost", usage_hint="caption"),
-        make_text("kpi_cost_val", f"${baseline_cost:,.0f}", usage_hint="h3"),
-        make_column("kpi_hcc", ["kpi_hcc_title", "kpi_hcc_val"]),
-        make_text("kpi_hcc_title", "Avg Clinical HCC Risk", usage_hint="caption"),
-        make_text("kpi_hcc_val", f"{baseline_hcc:.2f}", usage_hint="h3"),
-        make_column("kpi_liability", ["kpi_liab_title", "kpi_liab_val"]),
-        make_text("kpi_liab_title", "Unpriced Risk Gap", usage_hint="caption"),
-        make_text("kpi_liab_val", unpriced_gap, usage_hint="h3"),
+        *make_stat_tile("kpi_lives", "kpi_lives_title", "kpi_lives_val", "Monitored Population", f"{total_lives:,} Lives"),
+        *make_stat_tile("kpi_cost", "kpi_cost_title", "kpi_cost_val", "Baseline Median Cost", f"${baseline_cost:,.0f}"),
+        *make_stat_tile("kpi_hcc", "kpi_hcc_title", "kpi_hcc_val", "Avg Clinical HCC Risk", f"{baseline_hcc:.2f}"),
+        *make_stat_tile("kpi_liability", "kpi_liab_title", "kpi_liab_val", "Unpriced Risk Gap", unpriced_gap),
 
         # Map Visual Card
         make_card("map_container_card", "map_inner_col", elevation=2),

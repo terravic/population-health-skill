@@ -11,6 +11,7 @@ Displays side-by-side metric comparison tiles for the selected cohort vs. popula
 from typing import Any, Dict, List, Optional
 from ui.a2ui_catalog import (
     build_surface,
+    format_age_parts,
     make_text,
     make_column,
     make_row,
@@ -83,10 +84,11 @@ def get_cohort_comparison_surface(
             f"(benchmark {baseline_risk:.2f}) with COPD prevalence at {cohort_copd*100:.1f}%."
         )
 
-    age_suffix = f"{age_min}_{age_max}" if (age_min is not None and age_max is not None) else "ALL"
+    norm_state = (state or "").strip().upper() or "FL"
+    age_suffix = format_age_parts(age_min, age_max)[0]
     btn_context: Dict[str, Any] = {
-        "cohort_id": f"{state}_{age_suffix}",
-        "state": state,
+        "cohort_id": f"{norm_state}_{age_suffix}",
+        "state": norm_state,
         "cohort_cost": cohort_cost,
         "unpriced_liability": round(max(0.0, cost_diff), 2),
     }
@@ -114,7 +116,7 @@ def get_cohort_comparison_surface(
         make_text("c_hdr_title", f"Cohort Deep-Dive: {cohort_title}", usage_hint="h2"),
         make_text(
             "c_hdr_sub",
-            f"Target Population: N={cohort_n:,} Members | Filtered ZIPs: {cohort_zips} | State: {state}",
+            f"Target Population: N={cohort_n:,} Members | Filtered ZIPs: {cohort_zips} | State: {norm_state}",
             usage_hint="caption"
         ),
 

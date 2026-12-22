@@ -42,12 +42,13 @@ def get_us_choropleth_vega_spec(db: Optional[Any] = None) -> Dict[str, Any]:
         from engines.mock_database import get_database
         db = get_database()
 
-    rows = db._fetch_tuples(
+    rows = db.fetch_tuples(
         """
-        SELECT state, state_fips, ROUND(AVG(composite_environmental_risk), 2) AS risk
-        FROM V_combined
-        WHERE composite_environmental_risk IS NOT NULL
-        GROUP BY state, state_fips;
+        SELECT m.state, m.state_fips, ROUND(AVG(g.composite_environmental_risk), 2) AS risk
+        FROM members m
+        INNER JOIN geo_pdi g ON m.zip = g.zip
+        WHERE g.composite_environmental_risk IS NOT NULL
+        GROUP BY m.state, m.state_fips;
         """
     )
     risk_values = [
@@ -158,7 +159,7 @@ def get_cost_vs_hcc_scatter_spec(db: Optional[Any] = None, sample_size: int = 50
         from engines.mock_database import get_database
         db = get_database()
 
-    raw_rows, cols = db._fetch_rows(
+    raw_rows = db.fetch_tuples(
         """
         SELECT member_id, state, zip, hcc_score, total_cost
         FROM members
@@ -167,7 +168,16 @@ def get_cost_vs_hcc_scatter_spec(db: Optional[Any] = None, sample_size: int = 50
         """,
         (max(1, int(sample_size)),),
     )
-    rows = [dict(zip(cols, r)) for r in raw_rows]
+    rows = [
+        {
+            "member_id": member_id,
+            "state": state,
+            "zip": zip_code,
+            "hcc_score": hcc_score,
+            "total_cost": total_cost,
+        }
+        for member_id, state, zip_code, hcc_score, total_cost in raw_rows
+    ]
 
     return {
         "$schema": "https://vega.github.io/schema/vega-lite/v5.json",

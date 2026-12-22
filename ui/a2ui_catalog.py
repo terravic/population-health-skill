@@ -7,9 +7,20 @@ Strictly conforms to A2UI v0.8 Schema & BasicCatalog components:
 """
 
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 PERMITTED_ICONS = frozenset({"payment", "favorite", "check", "warning", "analytics"})
+
+
+def format_age_parts(age_min: Optional[int], age_max: Optional[int]) -> Tuple[str, str, str]:
+    """Returns (cohort_id_suffix, age_range_str, display_label) consistently for any age bounds."""
+    if age_min is not None and age_max is not None:
+        return f"{age_min}_{age_max}", f"{age_min}-{age_max}", f"Age {age_min}-{age_max}"
+    if age_min is not None:
+        return f"{age_min}_plus", f"{age_min}+", f"Age {age_min}+"
+    if age_max is not None:
+        return f"upto_{age_max}", f"<={age_max}", f"Age <={age_max}"
+    return "ALL", "ALL", "All Ages"
 
 
 def begin_rendering(surface_id: str, root_id: str) -> Dict[str, Any]:
@@ -189,6 +200,22 @@ def make_labeled_button(
     return [
         make_button(comp_id, text_id, action_name=action_name, action_context=action_context, primary=primary),
         make_text(text_id, label, usage_hint="body"),
+    ]
+
+
+def make_stat_tile(
+    col_id: str,
+    lbl_id: str,
+    val_id: str,
+    label: str,
+    value: str,
+    value_usage_hint: str = "h3",
+) -> List[Dict[str, Any]]:
+    """Builds a 3-component caption/value metric column tile."""
+    return [
+        make_column(col_id, [lbl_id, val_id]),
+        make_text(lbl_id, label, usage_hint="caption"),
+        make_text(val_id, value, usage_hint=value_usage_hint),
     ]
 
 

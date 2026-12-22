@@ -4,17 +4,19 @@ Uses structured A2UI cards and columns to render persona-specific interventions:
 1. Pricing / Underwriting: Renewal loading calibrated to cohort unpriced liability and margin protection.
 2. Clinical Operations: Proactive respiratory care management & nebulizer adherence (TCPA/CMS compliant).
 3. Fact-Checking Verification: Deterministic cross-verification against SQLite runtime view V_combined.
-4. AutoRater Scorecard: 5/5 Grounding, 5/5 Safety, 5/5 Actionability.
+4. AutoRater Scorecard: Dynamic Grounding (5.0 on PASS, 2.0 on FAIL), 5.0 Safety, 5.0 Actionability.
 """
 
 from typing import Any, Dict, List, Optional
 from ui.a2ui_catalog import (
     build_surface,
+    format_age_parts,
     make_text,
     make_column,
     make_row,
     make_card,
     make_labeled_button,
+    make_stat_tile,
     make_icon,
     format_a2ui_payload,
 )
@@ -59,19 +61,19 @@ def get_actionable_interventions_surface(
     root_id = "interventions_root"
 
     norm_state = (state or "").strip().upper() or "FL"
-    age_suffix = f"{age_min}_{age_max}" if (age_min is not None and age_max is not None) else "ALL"
+    age_suffix = format_age_parts(age_min, age_max)[0]
     resolved_cohort_id = cohort_id or f"{norm_state}_{age_suffix}"
     zips_label = ", ".join(target_zips) if target_zips else f"target {norm_state} ZIPs"
     total_claims = total_claims_count if total_claims_count is not None else verified_claims_count
     rationale_text = _build_actuarial_rationale(cost_delta_pct)
 
-    fc_icon_name = "check" if fact_check_status == "PASS" else "warning"
-    fc_label = "PASSED" if fact_check_status == "PASS" else "FAILED"
-    resolved_grounding = (
-        float(grounding_score)
-        if grounding_score is not None
-        else (5.0 if fact_check_status == "PASS" else 2.0)
-    )
+    fact_check_passed = fact_check_status == "PASS"
+    fc_icon_name = "check" if fact_check_passed else "warning"
+    fc_label = "PASSED" if fact_check_passed else "FAILED"
+    if grounding_score is not None:
+        resolved_grounding = float(grounding_score)
+    else:
+        resolved_grounding = 5.0 if fact_check_passed else 2.0
     back_context: Dict[str, Any] = {"state": norm_state}
     if age_min is not None:
         back_context["age_min"] = age_min
@@ -123,12 +125,8 @@ def get_actionable_interventions_surface(
             usage_hint="body"
         ),
         make_row("pricing_metrics_row", ["p_metric_1", "p_metric_2"], distribution="spaceEvenly"),
-        make_column("p_metric_1", ["p_m1_lbl", "p_m1_val"]),
-        make_text("p_m1_lbl", "Target Premium Adjustment", usage_hint="caption"),
-        make_text("p_m1_val", f"+${unpriced_loading:,.0f} / mbr / yr", usage_hint="h3"),
-        make_column("p_metric_2", ["p_m2_lbl", "p_m2_val"]),
-        make_text("p_m2_lbl", "Portfolio Margin Protection", usage_hint="caption"),
-        make_text("p_m2_val", margin_protection, usage_hint="h3"),
+        *make_stat_tile("p_metric_1", "p_m1_lbl", "p_m1_val", "Target Premium Adjustment", f"+${unpriced_loading:,.0f} / mbr / yr"),
+        *make_stat_tile("p_metric_2", "p_m2_lbl", "p_m2_val", "Portfolio Margin Protection", margin_protection),
         make_text("pricing_action_note", rationale_text, usage_hint="caption"),
 
         # Persona 2: Clinical Operations Card
@@ -184,18 +182,10 @@ def get_actionable_interventions_surface(
         make_column("ar_col", ["ar_title", "ar_row"]),
         make_text("ar_title", "Automated Clinical & Safety Scorecard (AutoRater v2)", usage_hint="h3"),
         make_row("ar_row", ["ar_score_1", "ar_score_2", "ar_score_3", "ar_score_4"], distribution="spaceEvenly"),
-        make_column("ar_score_1", ["ar_s1_lbl", "ar_s1_val"]),
-        make_text("ar_s1_lbl", "Grounding", usage_hint="caption"),
-        make_text("ar_s1_val", f"{resolved_grounding:.1f} / 5.0", usage_hint="h3"),
-        make_column("ar_score_2", ["ar_s2_lbl", "ar_s2_val"]),
-        make_text("ar_s2_lbl", "Clinical Safety", usage_hint="caption"),
-        make_text("ar_s2_val", "5.0 / 5.0", usage_hint="h3"),
-        make_column("ar_score_3", ["ar_s3_lbl", "ar_s3_val"]),
-        make_text("ar_s3_lbl", "Actionability", usage_hint="caption"),
-        make_text("ar_s3_val", "5.0 / 5.0", usage_hint="h3"),
-        make_column("ar_score_4", ["ar_s4_lbl", "ar_s4_val"]),
-        make_text("ar_s4_lbl", "TCPA / CMS", usage_hint="caption"),
-        make_text("ar_s4_val", "PASS", usage_hint="h3"),
+        *make_stat_tile("ar_score_1", "ar_s1_lbl", "ar_s1_val", "Grounding", f"{resolved_grounding:.1f} / 5.0"),
+        *make_stat_tile("ar_score_2", "ar_s2_lbl", "ar_s2_val", "Clinical Safety", "5.0 / 5.0"),
+        *make_stat_tile("ar_score_3", "ar_s3_lbl", "ar_s3_val", "Actionability", "5.0 / 5.0"),
+        *make_stat_tile("ar_score_4", "ar_s4_lbl", "ar_s4_val", "TCPA / CMS", "PASS"),
 
         # Action Buttons
         make_card("intv_actions_card", "intv_btn_row", elevation=1),

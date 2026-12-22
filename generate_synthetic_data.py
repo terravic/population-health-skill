@@ -6,6 +6,7 @@ Calibrated to match exact specification metrics:
 - Florida 40-50 High-Pollution Cohort (33010, 33142): Median Cost ~$13,900, Mean HCC ~0.93, COPD ~14.2%
 """
 
+import contextlib
 import itertools
 import json
 import math
@@ -61,8 +62,17 @@ _FL_TARGET_CONDITION_PROBS = (("copd", 0.142), ("diabetes", 0.11), ("hypertensio
 _DEFAULT_CONDITION_PROBS = (("copd", 0.076), ("diabetes", 0.145), ("hypertension", 0.285))
 
 
+_FL_HOTSPOT_GEO_RANGES = {
+    "aqi_range": (132.0, 145.0),
+    "pollen_range": (4.5, 4.8),
+    "food_desert_range": (0.75, 0.85),
+    "transit_barrier_range": (0.78, 0.88),
+}
+_FL_HOTSPOT_PROXY_RANGES = ProxyRanges((1.95, 2.25), (0.80, 0.90), (0.88, 0.95))
+
+
 def _clamp(value: float, low: float, high: float) -> float:
-    return low if value < low else (high if value > high else value)
+    return max(low, min(high, value))
 
 
 def _is_fl_target_cohort(state: str, age: int, zip_code: str) -> bool:
@@ -246,26 +256,24 @@ def generate_geo_pdi_data():
 
     for state, cfg in STATE_CONFIG.items():
         fips = cfg["fips"]
-        ranges = TIER_PROXY_RANGES[cfg["risk_tier"]]
+        tier_ranges = TIER_PROXY_RANGES[cfg["risk_tier"]]
         for zip_code in cfg["zips"]:
             if zip_code in FL_HOTSPOT_ZIPS:
                 comp_risk = 0.88 if zip_code == "33010" else 0.89
-                aqi = round(random.uniform(132.0, 145.0), 1)
-                pollen = round(random.uniform(4.5, 4.8), 2)
-                food_desert = round(random.uniform(0.75, 0.85), 3)
-                transit_barrier = round(random.uniform(0.78, 0.88), 3)
-                hcc_inefficiency = round(random.uniform(1.95, 2.25), 3)
-                struct_barrier = round(random.uniform(0.80, 0.90), 3)
-                aqi_proxy = round(random.uniform(0.88, 0.95), 3)
+                geo_cfg = _FL_HOTSPOT_GEO_RANGES
+                ranges = _FL_HOTSPOT_PROXY_RANGES
             else:
                 comp_risk = round(random.uniform(*cfg["composite_risk_range"]), 3)
-                aqi = round(random.uniform(*cfg["aqi_range"]), 1)
-                pollen = round(random.uniform(*cfg["pollen_range"]), 2)
-                food_desert = round(random.uniform(*cfg["food_desert_range"]), 3)
-                transit_barrier = round(random.uniform(*cfg["transit_barrier_range"]), 3)
-                hcc_inefficiency = round(random.uniform(*ranges.hcc), 3)
-                struct_barrier = round(random.uniform(*ranges.struct_barrier), 3)
-                aqi_proxy = round(random.uniform(*ranges.aqi_proxy), 3)
+                geo_cfg = cfg
+                ranges = tier_ranges
+
+            aqi = round(random.uniform(*geo_cfg["aqi_range"]), 1)
+            pollen = round(random.uniform(*geo_cfg["pollen_range"]), 2)
+            food_desert = round(random.uniform(*geo_cfg["food_desert_range"]), 3)
+            transit_barrier = round(random.uniform(*geo_cfg["transit_barrier_range"]), 3)
+            hcc_inefficiency = round(random.uniform(*ranges.hcc), 3)
+            struct_barrier = round(random.uniform(*ranges.struct_barrier), 3)
+            aqi_proxy = round(random.uniform(*ranges.aqi_proxy), 3)
 
             pdi_embed = generate_pdi_embedding(comp_risk, aqi, pollen)
 
@@ -293,7 +301,11 @@ def generate_geo_pdi_data():
 
 
 def generate_members_data(geo_pdi_list=None, num_members=5000):
-    """Generates 5,000 synthetic patient members calibrated to exact specs."""
+    """Generates synthetic patient members calibrated to exact specs.
+
+    `geo_pdi_list` is accepted for backwards compatibility and ignored.
+    """
+    del geo_pdi_list
     members = []
     states_list = list(STATE_WEIGHTS.keys())
     cum_weights = list(itertools.accumulate(STATE_WEIGHTS.values()))
@@ -323,19 +335,18 @@ def generate_members_data(geo_pdi_list=None, num_members=5000):
         if not conditions:
             conditions.append("none")
 
-        base_hcc = 0.52 + (0.009 * age)
-        if "copd" in conditions:
-            base_hcc += 0.38
-        if "diabetes" in conditions:
-            base_hcc += 0.30
-        if "hypertension" in conditions:
-            base_hcc += 0.15
-
         if in_fl_target:
             hcc_score = round(_clamp(np.random.normal(0.93, 0.12), 0.60, 1.40), 2)
             # Cost distribution calibrated around median $13,900
             cost_val = float(np.random.lognormal(_LOG_13900, 0.30))
         else:
+            base_hcc = 0.52 + (0.009 * age)
+            if "copd" in conditions:
+                base_hcc += 0.38
+            if "diabetes" in conditions:
+                base_hcc += 0.30
+            if "hypertension" in conditions:
+                base_hcc += 0.15
             hcc_score = round(_clamp(np.random.normal(base_hcc, 0.22), 0.35, 2.80), 2)
             # Baseline population cost calibrated around median $9,080
             mu = _LOG_8750 + (hcc_score - 1.10) * 0.40
@@ -367,7 +378,11 @@ def generate_members_data(geo_pdi_list=None, num_members=5000):
 
 
 def generate_baseline_stats(members=None, geo_pdi_list=None):
-    """Returns calibrated target population baseline records in long-format EAV."""
+    """Returns calibrated target population baseline records in long-format EAV.
+
+    `members` and `geo_pdi_list` are accepted for backwards compatibility and ignored.
+    """
+    del members, geo_pdi_list
     baseline_records = [
         {
             "cluster": "ALL",
@@ -427,12 +442,25 @@ def generate_baseline_stats(members=None, geo_pdi_list=None):
     return baseline_records
 
 
+def _write_json_atomic(target_path: str, payload: object) -> None:
+    """Atomically writes JSON via a sibling temp file to avoid partial outputs."""
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(target_path), prefix=".tmp_", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
 def main():
     print("Generating calibrated Population Health synthetic datasets...")
     os.makedirs(DATA_DIR, exist_ok=True)
     geo_pdi_list, proxies_list = generate_geo_pdi_data()
-    members_list = generate_members_data(num_members=5000)
-    baseline_stats = generate_baseline_stats()
+    members_list = generate_members_data(geo_pdi_list, num_members=5000)
+    baseline_stats = generate_baseline_stats(members_list, geo_pdi_list)
 
     datasets = [
         ("synthetic_geo_pdi.json", geo_pdi_list, "geo PDI records"),
@@ -441,18 +469,7 @@ def main():
         ("synthetic_baseline_stats.json", baseline_stats, "baseline stats"),
     ]
     for filename, payload, label in datasets:
-        target_path = os.path.join(DATA_DIR, filename)
-        fd, tmp_path = tempfile.mkstemp(dir=DATA_DIR, prefix=".tmp_", suffix=".json")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            os.replace(tmp_path, target_path)
-        except Exception:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
+        _write_json_atomic(os.path.join(DATA_DIR, filename), payload)
         print(f" Saved {len(payload)} {label} to data/{filename}")
 
     all_costs = [m["total_cost"] for m in members_list]

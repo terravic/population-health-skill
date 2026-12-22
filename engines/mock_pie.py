@@ -8,23 +8,48 @@ and produces automated evaluation scorecards (AutoRater v2).
 import functools
 import math
 from typing import Any, Dict, Optional
-from engines.mock_database import DEFAULT_BASELINE_STATS, MockDatabase, get_database
-from ui.a2ui_catalog import format_a2ui_payload
+from engines.mock_database import (
+    DEFAULT_BASELINE_STATS,
+    MockDatabase,
+    get_database,
+    normalize_state_label,
+)
+from ui.a2ui_catalog import format_a2ui_payload, format_age_parts
 from ui.templates_interventions import get_actionable_interventions_surface
 
 
+# Sentinel distinguishing omitted age bounds (inherit from cohort_summary) from explicit None (unbounded).
 _UNSET: Any = object()
+_TARGET_LOADING_ERR = "target_loading must be a non-negative finite number"
 
 
-def _format_age_parts(age_min: Optional[int], age_max: Optional[int]) -> tuple:
-    """Returns (cohort_id_suffix, age_range_str, display_label) consistently for any age bounds."""
-    if age_min is not None and age_max is not None:
-        return f"{age_min}_{age_max}", f"{age_min}-{age_max}", f"Age {age_min}-{age_max}"
-    if age_min is not None:
-        return f"{age_min}_plus", f"{age_min}+", f"Age {age_min}+"
-    if age_max is not None:
-        return f"upto_{age_max}", f"<={age_max}", f"Age <={age_max}"
-    return "ALL", "ALL", "All Ages"
+def _resolve_age_bound(
+    explicit: Any,
+    cohort_summary: Optional[Dict[str, Any]],
+    key: str,
+    default: int,
+) -> Optional[int]:
+    """Resolves explicit age bound, inheriting from cohort_summary when unset."""
+    if explicit is not _UNSET:
+        return explicit
+    if cohort_summary is not None:
+        return cohort_summary.get(key)
+    return default
+
+
+def _parse_target_loading(target_loading: Optional[float], default: float) -> float:
+    """Validates an optional target_loading override, failing closed on invalid numbers."""
+    if target_loading is None:
+        return default
+    if isinstance(target_loading, bool):
+        raise ValueError(_TARGET_LOADING_ERR)
+    try:
+        loading = float(target_loading)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(_TARGET_LOADING_ERR) from exc
+    if not math.isfinite(loading) or loading < 0:
+        raise ValueError(_TARGET_LOADING_ERR)
+    return loading
 
 
 def _values_match(cited: Any, expected: Any, tol: float = 0.01) -> bool:
@@ -42,8 +67,9 @@ def _values_match(cited: Any, expected: Any, tol: float = 0.01) -> bool:
 def _resolve_target_state(state: Optional[str], cohort_summary: Optional[Dict[str, Any]]) -> str:
     """Resolves uppercase state code while intentionally preserving 'ALL'."""
     for candidate in (state, (cohort_summary or {}).get("state")):
-        if isinstance(candidate, str) and candidate.strip():
-            return candidate.strip().upper()
+        resolved = normalize_state_label(candidate, default="")
+        if resolved:
+            return resolved
     return "FL"
 
 
@@ -112,16 +138,8 @@ class MockPIEEngine:
     ) -> Dict[str, Any]:
         """Generates dual-persona interventions, runs fact-checking, and emits Surface 3 A2UI payload."""
         norm_state = _resolve_target_state(state, cohort_summary)
-        resolved_age_min: Optional[int] = (
-            (cohort_summary.get("age_min") if cohort_summary is not None else 40)
-            if age_min is _UNSET
-            else age_min
-        )
-        resolved_age_max: Optional[int] = (
-            (cohort_summary.get("age_max") if cohort_summary is not None else 50)
-            if age_max is _UNSET
-            else age_max
-        )
+        resolved_age_min = _resolve_age_bound(age_min, cohort_summary, "age_min", 40)
+        resolved_age_max = _resolve_age_bound(age_max, cohort_summary, "age_max", 50)
         if cohort_summary is None:
             cohort_summary = self.db.get_cohort_summary(
                 state=norm_state, age_min=resolved_age_min, age_max=resolved_age_max
@@ -131,17 +149,7 @@ class MockPIEEngine:
         median_cost = float(cohort_summary.get("median_cost", 0.0))
         baseline_cost = float(cohort_summary.get("baseline_cost", DEFAULT_BASELINE_STATS["total_cost"]))
         unpriced_diff = round(max(0.0, median_cost - baseline_cost), 2)
-        if target_loading is not None:
-            if isinstance(target_loading, bool):
-                raise ValueError("target_loading must be a non-negative finite number")
-            try:
-                loading_amount = float(target_loading)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("target_loading must be a non-negative finite number") from exc
-            if not math.isfinite(loading_amount) or loading_amount < 0:
-                raise ValueError("target_loading must be a non-negative finite number")
-        else:
-            loading_amount = unpriced_diff
+        loading_amount = _parse_target_loading(target_loading, unpriced_diff)
 
         total_margin_prot_num = round((loading_amount * max(0, cohort_n)) / 1_000_000, 2)
         margin_prot_str = f"${total_margin_prot_num:.2f}M"
@@ -150,7 +158,7 @@ class MockPIEEngine:
         if not target_zips and norm_state != "ALL":
             target_zips = self.db.get_top_zips_for_state(norm_state, limit=2)
 
-        age_suffix, age_range_str, age_label = _format_age_parts(resolved_age_min, resolved_age_max)
+        age_suffix, age_range_str, age_label = format_age_parts(resolved_age_min, resolved_age_max)
         resolved_cohort_id = cohort_id or f"{norm_state}_{age_suffix}"
 
         pricing_rec = _build_pricing_recommendation(loading_amount, cohort_n, target_zips, margin_prot_str)

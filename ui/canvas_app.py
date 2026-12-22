@@ -7,6 +7,7 @@ Chart.js from public CDNs; all datasets and map imagery are embedded locally).
 """
 
 import base64
+import contextlib
 import html as html_lib
 import json
 import os
@@ -55,12 +56,10 @@ class CanvasContext:
 def _safe_json_for_script(obj: Any) -> str:
     """Serializes JSON safely for embedding inside an HTML <script> tag."""
     return (
-        json.dumps(obj, separators=(",", ":"), allow_nan=False)
+        json.dumps(obj, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
         .replace("&", "\\u0026")
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
     )
 
 
@@ -121,7 +120,7 @@ def _collect_canvas_context(base_dir: str, db: MockDatabase) -> CanvasContext:
         tx_agg=state_agg_map.get("TX", DEFAULT_HOTSPOT_AGGS["TX"]),
         fl_zips_str=html_lib.escape(", ".join(fl_summary.get("top_zips") or ["33010", "33142"])),
         fl_loading=fl_loading,
-        fl_margin_str=html_lib.escape(f"${margin_m:.2f}M"),
+        fl_margin_str=f"${margin_m:.2f}M",
         # Pre-encode local images as Base64 data URIs so Canvas has zero local file path dependency
         map_base64=get_image_base64("assets/us_risk_heatmap.png", base_dir),
         hotspots_base64=get_image_base64("assets/regional_hotspots.png", base_dir),
@@ -851,7 +850,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
                   Agricultural particulate burden in Fresno (Mean AQI: {ctx.ca_agg['mean_aqi']:.1f}).
                 </p>
                 <div class="text-[11px] font-bold text-orange-700 dark:text-orange-400 pt-0.5">
-                  State Median Claims: ${ctx.ca_agg.get('median_cost', 8920):,.0f}/mbr
+                  State Median Claims: ${ctx.ca_agg['median_cost']:,.0f}/mbr
                 </div>
               </button>
 
@@ -867,7 +866,7 @@ def generate_canvas_html(base_dir: str = BASE_DIR, db: Optional[MockDatabase] = 
                   Industrial emissions corridor in Harris County (Mean AQI: {ctx.tx_agg['mean_aqi']:.1f}).
                 </p>
                 <div class="text-[11px] font-bold text-amber-700 dark:text-amber-400 pt-0.5">
-                  State Median Claims: ${ctx.tx_agg.get('median_cost', 8783):,.0f}/mbr
+                  State Median Claims: ${ctx.tx_agg['median_cost']:,.0f}/mbr
                 </div>
               </button>
             </div>
@@ -1403,10 +1402,8 @@ def _write_text_atomic(target_path: str, content: str) -> None:
             f.write(content)
         os.replace(tmp_path, target_path)
     except Exception:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp_path)
-        except OSError:
-            pass
         raise
 
 

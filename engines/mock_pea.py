@@ -101,19 +101,30 @@ class MockPEAEngine:
         desc_by_name = {c["name"]: c.get("description", "") for c in intake["candidates"]}
         primary_proxy = s2_proxies[0]
         secondary_proxy = s2_proxies[1] if len(s2_proxies) > 1 else None
+        if secondary_proxy is not None:
+            secondary_kwargs = {
+                "proxy_2_name": secondary_proxy["name"],
+                "proxy_2_corr": secondary_proxy["correlation_r"],
+                "proxy_2_stability": secondary_proxy["time_stability"],
+                "proxy_2_desc": desc_by_name.get(secondary_proxy["name"]),
+            }
+        else:
+            secondary_kwargs = {
+                "proxy_2_name": None,
+                "proxy_2_corr": 0.0,
+                "proxy_2_stability": 0.0,
+                "proxy_2_desc": None,
+            }
 
         a2ui_messages = get_hitl_approval_surface(
             problem_statement=problem_statement,
             proxy_1_name=primary_proxy["name"],
             proxy_1_corr=primary_proxy["correlation_r"],
             proxy_1_stability=primary_proxy["time_stability"],
-            proxy_2_name=secondary_proxy["name"] if secondary_proxy is not None else None,
-            proxy_2_corr=secondary_proxy["correlation_r"] if secondary_proxy is not None else 0.0,
-            proxy_2_stability=secondary_proxy["time_stability"] if secondary_proxy is not None else 0.0,
+            proxy_1_desc=desc_by_name.get(primary_proxy["name"]),
             r2_gain=s2_results["combined_r2_gain_pct"],
             silhouette_score=s1_results["silhouette_score"],
-            proxy_1_desc=desc_by_name.get(primary_proxy["name"]),
-            proxy_2_desc=desc_by_name.get(secondary_proxy["name"]) if secondary_proxy is not None else None,
+            **secondary_kwargs,
         )
 
         return {

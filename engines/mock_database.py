@@ -7,14 +7,13 @@ the runtime view V_combined with zero cloud dependencies.
 import bisect
 import contextlib
 import functools
-import itertools
 import json
 import os
 import sqlite3
 import threading
 from collections import Counter, defaultdict
 from statistics import median
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -74,6 +73,59 @@ DEFAULT_MONTHLY_CURVE: Tuple[Tuple[int, ...], Tuple[int, ...]] = (
     (55, 60, 68, 75, 82, 88, 92, 87, 80, 72, 64, 58),
 )
 
+_COHORT_QUERY_COLUMNS: Tuple[str, ...] = (
+    "member_id",
+    "age",
+    "gender",
+    "state",
+    "zip",
+    "chronic_conditions",
+    "hcc_score",
+    "total_cost",
+    "aqi_pm25",
+    "pollen_upi",
+    "composite_environmental_risk",
+    "hcc_inefficiency_score",
+)
+_COHORT_SELECT_CLAUSE = ", ".join(_COHORT_QUERY_COLUMNS)
+_COHORT_COL_IDX: Dict[str, int] = {col: i for i, col in enumerate(_COHORT_QUERY_COLUMNS)}
+_COHORT_TUPLE_KEYS: Tuple[int, ...] = (
+    _COHORT_COL_IDX["zip"],
+    _COHORT_COL_IDX["chronic_conditions"],
+    _COHORT_COL_IDX["hcc_score"],
+    _COHORT_COL_IDX["total_cost"],
+    _COHORT_COL_IDX["aqi_pm25"],
+    _COHORT_COL_IDX["composite_environmental_risk"],
+)
+_COHORT_MAPPING_KEYS: Tuple[str, ...] = (
+    "zip",
+    "chronic_conditions",
+    "hcc_score",
+    "total_cost",
+    "aqi_pm25",
+    "composite_environmental_risk",
+)
+_ALLOWED_ORDER_BY_COLS: Dict[str, str] = {col: col for col in _COHORT_QUERY_COLUMNS}
+_ALLOWED_ORDER_DIRS: Dict[str, str] = {"ASC": "ASC", "DESC": "DESC"}
+
+
+def _validate_order_by(order_by: str) -> str:
+    """Validates and normalizes an ORDER BY clause against the cohort column allowlist."""
+    if not isinstance(order_by, str):
+        raise ValueError("order_by must be a string")
+    parts = order_by.strip().split()
+    if len(parts) == 1:
+        raw_col, raw_dir = parts[0], "ASC"
+    elif len(parts) == 2:
+        raw_col, raw_dir = parts
+    else:
+        raise ValueError(f"Invalid order_by clause: {order_by!r}")
+    safe_col = _ALLOWED_ORDER_BY_COLS.get(raw_col.lower())
+    safe_dir = _ALLOWED_ORDER_DIRS.get(raw_dir.upper())
+    if safe_col is None or safe_dir is None:
+        raise ValueError(f"Unsupported order_by clause: {order_by!r}")
+    return f"{safe_col} {safe_dir}"
+
 
 def _pct_delta(value: float, baseline: float) -> float:
     """Computes percentage change relative to baseline, returning 0.0 if baseline is zero."""
@@ -82,21 +134,17 @@ def _pct_delta(value: float, baseline: float) -> float:
     return round(((value - baseline) / baseline) * 100, 1)
 
 
-def _round_or_zero(value: Any, digits: int) -> float:
-    return round(float(value), digits) if value is not None else 0.0
-
-
-def _summarize_age_buckets(
-    costs_buckets: List[List[float]],
-    hcc_sums: List[float],
-    hcc_cnts: List[int],
-) -> Tuple[List[float], List[float]]:
-    costs = [round(float(median(bucket)), 2) if bucket else 0.0 for bucket in costs_buckets]
-    hccs = [
-        round(hcc_sum / hcc_cnt, 2) if hcc_cnt else 0.0
-        for hcc_sum, hcc_cnt in zip(hcc_sums, hcc_cnts)
-    ]
-    return costs, hccs
+def _sample_non_null_values(records: List[Any], limit: int = 100) -> List[Any]:
+    """Collects up to `limit` non-null values across record dicts, tuples, or sqlite3.Row."""
+    out: List[Any] = []
+    for r in records:
+        vals = r.values() if isinstance(r, dict) else r
+        for val in vals:
+            if val is not None:
+                out.append(val)
+                if len(out) >= limit:
+                    return out
+    return out
 
 
 def normalize_state(state: Optional[str]) -> Optional[str]:
@@ -107,6 +155,143 @@ def normalize_state(state: Optional[str]) -> Optional[str]:
     if not cleaned or cleaned == "ALL":
         return None
     return cleaned
+
+
+def normalize_state_label(state: Optional[str], default: str = "FL") -> str:
+    """Normalizes a state display/API code to uppercase while preserving 'ALL'."""
+    if isinstance(state, str):
+        cleaned = state.strip().upper()
+        if cleaned:
+            return cleaned
+    return default
+
+
+class _Baselines(NamedTuple):
+    total_cost: float
+    hcc_score: float
+    copd_prevalence: float
+    composite_risk: float
+
+
+class _AgeBracketStats:
+    """Tracks per-age-bracket cost lists and HCC averages across AGE_BRACKETS."""
+
+    __slots__ = ("costs", "hcc_sums", "hcc_cnts")
+
+    def __init__(self, num_brackets: int):
+        self.costs: List[List[float]] = [[] for _ in range(num_brackets)]
+        self.hcc_sums = [0.0] * num_brackets
+        self.hcc_cnts = [0] * num_brackets
+
+    def add(self, idx: int, cost: Optional[float], hcc: Optional[float]) -> None:
+        if cost is not None:
+            self.costs[idx].append(cost)
+        if hcc is not None:
+            self.hcc_sums[idx] += hcc
+            self.hcc_cnts[idx] += 1
+
+    def summarize(self) -> Tuple[List[float], List[float]]:
+        costs = [round(float(median(bucket)), 2) if bucket else 0.0 for bucket in self.costs]
+        hccs = [
+            round(hcc_sum / hcc_cnt, 2) if hcc_cnt else 0.0
+            for hcc_sum, hcc_cnt in zip(self.hcc_sums, self.hcc_cnts)
+        ]
+        return costs, hccs
+
+
+class _CohortStats:
+    """Single-pass slotted accumulator for cohort and state-level aggregate metrics."""
+
+    __slots__ = (
+        "count",
+        "costs",
+        "hcc_sum",
+        "hcc_cnt",
+        "risk_sum",
+        "risk_cnt",
+        "aqi_sum",
+        "aqi_cnt",
+        "copd_cnt",
+        "zips",
+    )
+
+    def __init__(self, zips: Optional[Counter] = None):
+        self.count = 0
+        self.costs: List[float] = []
+        self.hcc_sum = 0.0
+        self.hcc_cnt = 0
+        self.risk_sum = 0.0
+        self.risk_cnt = 0
+        self.aqi_sum = 0.0
+        self.aqi_cnt = 0
+        self.copd_cnt = 0
+        self.zips: Optional[Counter] = zips
+
+    @property
+    def risk_sort_key(self) -> float:
+        # -1.0 places missing-risk states after all [0.0, 1.0] scores in descending sort
+        return (self.risk_sum / self.risk_cnt) if self.risk_cnt else -1.0
+
+    def to_state_aggregate(self, state_key: Any, base_cost: float) -> Dict[str, Any]:
+        med_cost = round(float(median(self.costs)), 2) if self.costs else 0.0
+        avg_cost = (sum(self.costs) / len(self.costs)) if self.costs else None
+        return {
+            "state": state_key,
+            "count": self.count,
+            "avg_cost": avg_cost,
+            "median_cost": med_cost,
+            "mean_hcc": round(self.hcc_sum / self.hcc_cnt, 2) if self.hcc_cnt else 0.0,
+            "mean_risk": round(self.risk_sum / self.risk_cnt, 2) if self.risk_cnt else 0.0,
+            "mean_aqi": round(self.aqi_sum / self.aqi_cnt, 1) if self.aqi_cnt else 0.0,
+            "copd_rate": round(self.copd_cnt / self.count, 3) if self.count else 0.0,
+            "unpriced_gap": round(max(0.0, med_cost - base_cost), 2),
+        }
+
+    def to_summary(
+        self,
+        state_label: str,
+        age_min: Optional[int],
+        age_max: Optional[int],
+        baselines: _Baselines,
+    ) -> Dict[str, Any]:
+        if self.count:
+            median_cost = float(median(self.costs)) if self.costs else 0.0
+            mean_hcc = (self.hcc_sum / self.hcc_cnt) if self.hcc_cnt else 0.0
+            copd_prev = self.copd_cnt / self.count
+            mean_risk = (self.risk_sum / self.risk_cnt) if self.risk_cnt else 0.0
+            mean_aqi = (self.aqi_sum / self.aqi_cnt) if self.aqi_cnt else 0.0
+            cost_delta = _pct_delta(median_cost, baselines.total_cost)
+            hcc_delta = _pct_delta(mean_hcc, baselines.hcc_score)
+            copd_delta = _pct_delta(copd_prev, baselines.copd_prevalence)
+            risk_delta = _pct_delta(mean_risk, baselines.composite_risk)
+            unpriced = round(max(0.0, median_cost - baselines.total_cost), 2)
+            top_zips = [z for z, _ in self.zips.most_common(2)] if self.zips else []
+        else:
+            median_cost = mean_hcc = copd_prev = mean_risk = mean_aqi = 0.0
+            cost_delta = hcc_delta = copd_delta = risk_delta = unpriced = 0.0
+            top_zips = []
+
+        return {
+            "cohort_n": self.count,
+            "state": state_label,
+            "age_min": age_min,
+            "age_max": age_max,
+            "median_cost": round(median_cost, 2),
+            "mean_hcc": round(mean_hcc, 2),
+            "copd_prevalence": round(copd_prev, 3),
+            "composite_risk": round(mean_risk, 2),
+            "mean_aqi": round(mean_aqi, 1),
+            "baseline_cost": baselines.total_cost,
+            "baseline_hcc": baselines.hcc_score,
+            "baseline_copd": baselines.copd_prevalence,
+            "baseline_risk": baselines.composite_risk,
+            "cost_delta_pct": cost_delta,
+            "hcc_delta_pct": hcc_delta,
+            "copd_delta_pct": copd_delta,
+            "risk_delta_pct": risk_delta,
+            "unpriced_liability": unpriced,
+            "top_zips": top_zips,
+        }
 
 
 class MockDatabase:
@@ -125,6 +310,32 @@ class MockDatabase:
         except Exception:
             self.conn.close()
             raise
+
+    def close(self) -> None:
+        """Closes the underlying SQLite connection under lock."""
+        with self._lock:
+            self.conn.close()
+
+    def __enter__(self) -> "MockDatabase":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def clone(self) -> "MockDatabase":
+        """Returns an isolated in-memory copy via SQLite backup without reparsing JSON."""
+        copy = MockDatabase.__new__(MockDatabase)
+        copy.data_dir = self.data_dir
+        copy._lock = threading.RLock()
+        copy.conn = sqlite3.connect(":memory:", check_same_thread=False)
+        copy.conn.row_factory = sqlite3.Row
+        try:
+            with self._lock:
+                self.conn.backup(copy.conn)
+        except Exception:
+            copy.conn.close()
+            raise
+        return copy
 
     def _init_schema(self):
         """Initializes relational tables for members, geo context, proxies, and baseline."""
@@ -196,19 +407,14 @@ class MockDatabase:
         """Loads JSON files from data directory into SQLite tables."""
         with contextlib.closing(self.conn.cursor()) as cur:
             members = self._load_json_dataset("synthetic_members.json")
-            cond_json_cache: Dict[Tuple[str, ...], str] = {}
 
-            def _encode_conditions(conds: List[str]) -> str:
-                key = tuple(conds)
-                encoded = cond_json_cache.get(key)
-                if encoded is None:
-                    encoded = json.dumps(conds)
-                    cond_json_cache[key] = encoded
-                return encoded
+            @functools.lru_cache(maxsize=32)
+            def _encode_conditions(conds: Tuple[str, ...]) -> str:
+                return json.dumps(conds)
 
             cur.executemany(
                 "INSERT INTO members VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                [
+                (
                     (
                         m["member_id"],
                         m["age"],
@@ -216,18 +422,18 @@ class MockDatabase:
                         m["state"],
                         m["state_fips"],
                         m["zip"],
-                        _encode_conditions(m["chronic_conditions"]),
+                        _encode_conditions(tuple(m["chronic_conditions"])),
                         m["hcc_score"],
                         m["total_cost"],
                     )
                     for m in members
-                ],
+                ),
             )
 
             geo_list = self._load_json_dataset("synthetic_geo_pdi.json")
             cur.executemany(
                 "INSERT INTO geo_pdi VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                [
+                (
                     (
                         g["state"],
                         g["state_fips"],
@@ -240,13 +446,13 @@ class MockDatabase:
                         g["composite_environmental_risk"],
                     )
                     for g in geo_list
-                ],
+                ),
             )
 
             proxies = self._load_json_dataset("synthetic_proxies.json")
             cur.executemany(
                 "INSERT INTO proxies VALUES (?, ?, ?, ?, ?);",
-                [
+                (
                     (
                         p["zip"],
                         p["state"],
@@ -255,13 +461,13 @@ class MockDatabase:
                         p["air_quality_proxy"],
                     )
                     for p in proxies
-                ],
+                ),
             )
 
             baseline_list = self._load_json_dataset("synthetic_baseline_stats.json")
             cur.executemany(
                 "INSERT INTO baseline_stats VALUES (?, ?, ?, ?, ?, ?, ?);",
-                [
+                (
                     (
                         b["cluster"],
                         b["feature_source"],
@@ -272,7 +478,7 @@ class MockDatabase:
                         b["population_value"],
                     )
                     for b in baseline_list
-                ],
+                ),
             )
 
             cur.execute("CREATE INDEX idx_members_upper_state_age ON members(UPPER(state), age);")
@@ -310,52 +516,62 @@ class MockDatabase:
             """)
         self.conn.commit()
 
-    def _fetch_rows(self, sql: str, params: Optional[Tuple] = None) -> Tuple[List[sqlite3.Row], List[str]]:
+    def fetch_rows(self, sql: str, params: Optional[Tuple] = None) -> Tuple[List[sqlite3.Row], List[str]]:
         """Executes SQL under lock and returns raw SQLite rows and column names."""
         with self._lock, contextlib.closing(self.conn.cursor()) as cur:
-            cur.execute(sql, params) if params else cur.execute(sql)
+            cur.execute(sql, params or ())
             cols = [desc[0] for desc in cur.description] if cur.description else []
             rows = cur.fetchall()
         return rows, cols
 
-    def _fetch_tuples(self, sql: str, params: Optional[Tuple] = None) -> List[Tuple[Any, ...]]:
+    def fetch_tuples(self, sql: str, params: Optional[Tuple] = None) -> List[Tuple[Any, ...]]:
         """Executes SQL under lock and returns plain tuples to avoid sqlite3.Row lookup overhead."""
         with self._lock, contextlib.closing(self.conn.cursor()) as cur:
             cur.row_factory = None
-            cur.execute(sql, params) if params else cur.execute(sql)
+            cur.execute(sql, params or ())
             return cur.fetchall()
 
     def execute_query(self, sql: str, params: Optional[Tuple] = None) -> Tuple[List[Dict[str, Any]], List[str], List[Any]]:
         """Executes safe SQL against V_combined and returns records, columns, and flattened values_array."""
-        rows, cols = self._fetch_rows(sql, params)
+        rows, cols = self.fetch_rows(sql, params)
         records = [dict(zip(cols, row)) for row in rows]
         values_array = [val for r in rows for val in r if val is not None]
         return records, cols, values_array
 
     def get_baseline_stats_dict(self) -> Dict[str, float]:
         """Returns baseline population statistics dictionary."""
-        rows, _ = self._fetch_rows(
+        rows, _ = self.fetch_rows(
             "SELECT feature_name, population_value FROM baseline_stats WHERE cluster = 'ALL';"
         )
         return {r["feature_name"]: r["population_value"] for r in rows}
+
+    def _resolved_baselines(self) -> _Baselines:
+        """Returns baseline metrics populated with DEFAULT_BASELINE_STATS fallbacks."""
+        baseline = self.get_baseline_stats_dict()
+        return _Baselines(
+            total_cost=float(baseline.get("total_cost", DEFAULT_BASELINE_STATS["total_cost"])),
+            hcc_score=float(baseline.get("hcc_score", DEFAULT_BASELINE_STATS["hcc_score"])),
+            copd_prevalence=float(baseline.get("copd_prevalence", DEFAULT_BASELINE_STATS["copd_prevalence"])),
+            composite_risk=float(baseline.get("composite_risk", DEFAULT_BASELINE_STATS["composite_risk"])),
+        )
 
     def get_top_zips_for_state(self, state: Optional[str], limit: int = 2) -> List[str]:
         """Returns top highest-risk ZIP codes for a given state from geo_pdi."""
         norm_state = normalize_state(state)
         if norm_state:
-            rows, _ = self._fetch_rows(
+            rows, _ = self.fetch_rows(
                 "SELECT zip FROM geo_pdi WHERE state = ? ORDER BY composite_environmental_risk DESC, zip ASC LIMIT ?;",
                 (norm_state, limit),
             )
         else:
-            rows, _ = self._fetch_rows(
+            rows, _ = self.fetch_rows(
                 "SELECT zip FROM geo_pdi ORDER BY composite_environmental_risk DESC, zip ASC LIMIT ?;",
                 (limit,),
             )
         return [r["zip"] for r in rows]
 
     @staticmethod
-    def build_cohort_query(
+    def _build_cohort_where(
         state: Optional[str] = None,
         age_min: Optional[int] = None,
         age_max: Optional[int] = None,
@@ -363,9 +579,8 @@ class MockDatabase:
         condition: Optional[str] = None,
         min_risk: Optional[float] = None,
         min_aqi: Optional[float] = None,
-        order_by: Optional[str] = None,
     ) -> Tuple[str, List[Any]]:
-        """Builds a parameterized cohort SELECT query against V_combined."""
+        """Builds a parameterized WHERE clause and bound parameter list for cohort filtering."""
         norm_state = normalize_state(state)
         conditions: List[str] = []
         params: List[Any] = []
@@ -394,14 +609,37 @@ class MockDatabase:
             placeholders = ",".join(["?"] * len(zips))
             conditions.append(f"zip IN ({placeholders})")
             params.extend(zips)
+        return (" AND ".join(conditions) if conditions else "1=1"), params
 
-        where_clause = " AND ".join(conditions) if conditions else "1=1"
-        order_clause = f"\n            ORDER BY {order_by}" if order_by else ""
+    @staticmethod
+    def build_cohort_query(
+        state: Optional[str] = None,
+        age_min: Optional[int] = None,
+        age_max: Optional[int] = None,
+        zips: Optional[List[str]] = None,
+        condition: Optional[str] = None,
+        min_risk: Optional[float] = None,
+        min_aqi: Optional[float] = None,
+        order_by: Optional[str] = None,
+    ) -> Tuple[str, List[Any]]:
+        """Builds a parameterized cohort SELECT query against V_combined."""
+        where_clause, params = MockDatabase._build_cohort_where(
+            state=state,
+            age_min=age_min,
+            age_max=age_max,
+            zips=zips,
+            condition=condition,
+            min_risk=min_risk,
+            min_aqi=min_aqi,
+        )
+        order_clause = (
+            f"\n            ORDER BY {_validate_order_by(order_by)}"
+            if order_by is not None
+            else ""
+        )
         sql = f"""
             SELECT
-                member_id, age, gender, state, zip, chronic_conditions,
-                hcc_score, total_cost, aqi_pm25, pollen_upi,
-                composite_environmental_risk, hcc_inefficiency_score
+                {_COHORT_SELECT_CLAUSE}
             FROM V_combined
             WHERE {where_clause}{order_clause};
         """
@@ -415,109 +653,74 @@ class MockDatabase:
         age_min: Optional[int],
         age_max: Optional[int],
     ) -> Dict[str, Any]:
-        """Aggregates cohort rows into the standard summary schema against population baseline."""
+        """Aggregates cohort rows into the standard summary schema against population baseline.
+
+        Accepts `dict` records, `sqlite3.Row` objects, or positional tuples matching
+        `_COHORT_QUERY_COLUMNS` (as returned by `build_cohort_query()`).
+        """
         norm_state = normalize_state(state)
-        baseline = self.get_baseline_stats_dict()
-        base_cost = float(baseline.get("total_cost", DEFAULT_BASELINE_STATS["total_cost"]))
-        base_hcc = float(baseline.get("hcc_score", DEFAULT_BASELINE_STATS["hcc_score"]))
-        base_copd = float(baseline.get("copd_prevalence", DEFAULT_BASELINE_STATS["copd_prevalence"]))
-        base_risk = float(baseline.get("composite_risk", DEFAULT_BASELINE_STATS["composite_risk"]))
+        baselines = self._resolved_baselines()
+        zips: Counter = Counter()
+        stats = _CohortStats(zips=zips)
+        if records:
+            costs = stats.costs
+            hcc_sum = risk_sum = aqi_sum = 0.0
+            hcc_cnt = risk_cnt = aqi_cnt = copd_cnt = 0
+            copd_cache: Dict[Optional[str], bool] = {}
 
-        cohort_n = len(records)
-        if not cohort_n:
-            return {
-                "cohort_n": 0,
-                "state": norm_state or "ALL",
-                "age_min": age_min,
-                "age_max": age_max,
-                "median_cost": 0.0,
-                "mean_hcc": 0.0,
-                "copd_prevalence": 0.0,
-                "composite_risk": 0.0,
-                "mean_aqi": 0.0,
-                "baseline_cost": base_cost,
-                "baseline_hcc": base_hcc,
-                "baseline_copd": base_copd,
-                "baseline_risk": base_risk,
-                "cost_delta_pct": 0.0,
-                "hcc_delta_pct": 0.0,
-                "copd_delta_pct": 0.0,
-                "risk_delta_pct": 0.0,
-                "unpriced_liability": 0.0,
-                "top_zips": [],
-                "values_array": [],
-            }
+            is_tuple = isinstance(records[0], tuple)
+            expected_len = len(_COHORT_QUERY_COLUMNS)
+            keys: Tuple[Any, ...] = _COHORT_TUPLE_KEYS if is_tuple else _COHORT_MAPPING_KEYS
+            k_zip, k_chronic, k_hcc, k_cost, k_aqi, k_risk = keys
 
-        costs: List[float] = []
-        hcc_sum = risk_sum = aqi_sum = 0.0
-        hcc_cnt = risk_cnt = aqi_cnt = copd_cnt = 0
-        zip_counts: Counter = Counter()
+            for r in records:
+                if is_tuple and (not isinstance(r, tuple) or len(r) != expected_len):
+                    raise ValueError(
+                        f"Tuple records must have {expected_len} columns matching build_cohort_query()"
+                    )
+                cost = r[k_cost]
+                if cost is not None:
+                    costs.append(cost)
+                hcc = r[k_hcc]
+                if hcc is not None:
+                    hcc_sum += hcc
+                    hcc_cnt += 1
+                risk = r[k_risk]
+                if risk is not None:
+                    risk_sum += risk
+                    risk_cnt += 1
+                aqi = r[k_aqi]
+                if aqi is not None:
+                    aqi_sum += aqi
+                    aqi_cnt += 1
+                chronic = r[k_chronic]
+                has_copd = copd_cache.get(chronic)
+                if has_copd is None:
+                    has_copd = "copd" in (chronic or "").lower()
+                    copd_cache[chronic] = has_copd
+                if has_copd:
+                    copd_cnt += 1
+                zip_code = r[k_zip]
+                if zip_code:
+                    zips[zip_code] += 1
 
-        for r in records:
-            cost = r["total_cost"]
-            if cost is not None:
-                costs.append(cost)
-            hcc = r["hcc_score"]
-            if hcc is not None:
-                hcc_sum += hcc
-                hcc_cnt += 1
-            risk = r["composite_environmental_risk"]
-            if risk is not None:
-                risk_sum += risk
-                risk_cnt += 1
-            aqi = r["aqi_pm25"]
-            if aqi is not None:
-                aqi_sum += aqi
-                aqi_cnt += 1
-            if "copd" in (r["chronic_conditions"] or "").lower():
-                copd_cnt += 1
-            zip_code = r["zip"]
-            if zip_code:
-                zip_counts[zip_code] += 1
+            stats.count = len(records)
+            stats.hcc_sum = hcc_sum
+            stats.hcc_cnt = hcc_cnt
+            stats.risk_sum = risk_sum
+            stats.risk_cnt = risk_cnt
+            stats.aqi_sum = aqi_sum
+            stats.aqi_cnt = aqi_cnt
+            stats.copd_cnt = copd_cnt
 
-        median_cost = float(median(costs)) if costs else 0.0
-        mean_hcc = (hcc_sum / hcc_cnt) if hcc_cnt else 0.0
-        copd_prev = copd_cnt / cohort_n
-        mean_risk = (risk_sum / risk_cnt) if risk_cnt else 0.0
-        mean_aqi = (aqi_sum / aqi_cnt) if aqi_cnt else 0.0
-
-        if values_array is not None:
-            sample_values = values_array[:100]
+        summary = stats.to_summary(norm_state or "ALL", age_min, age_max, baselines)
+        if not stats.count:
+            summary["values_array"] = []
+        elif values_array is not None:
+            summary["values_array"] = values_array[:100]
         else:
-            sample_values = list(
-                itertools.islice(
-                    (
-                        val
-                        for r in records
-                        for val in (r.values() if isinstance(r, dict) else r)
-                        if val is not None
-                    ),
-                    100,
-                )
-            )
-
-        return {
-            "cohort_n": cohort_n,
-            "state": norm_state or "ALL",
-            "age_min": age_min,
-            "age_max": age_max,
-            "median_cost": round(median_cost, 2),
-            "mean_hcc": round(mean_hcc, 2),
-            "copd_prevalence": round(copd_prev, 3),
-            "composite_risk": round(mean_risk, 2),
-            "mean_aqi": round(mean_aqi, 1),
-            "baseline_cost": base_cost,
-            "baseline_hcc": base_hcc,
-            "baseline_copd": base_copd,
-            "baseline_risk": base_risk,
-            "cost_delta_pct": _pct_delta(median_cost, base_cost),
-            "hcc_delta_pct": _pct_delta(mean_hcc, base_hcc),
-            "copd_delta_pct": _pct_delta(copd_prev, base_copd),
-            "risk_delta_pct": _pct_delta(mean_risk, base_risk),
-            "unpriced_liability": round(max(0.0, median_cost - base_cost), 2),
-            "top_zips": [z for z, _ in zip_counts.most_common(2)],
-            "values_array": sample_values,
-        }
+            summary["values_array"] = _sample_non_null_values(records, 100)
+        return summary
 
     def get_cohort_count(
         self,
@@ -526,20 +729,10 @@ class MockDatabase:
         age_max: Optional[int] = None,
     ) -> int:
         """Returns matching member count directly from the indexed members table."""
-        conditions: List[str] = []
-        params: List[Any] = []
-        norm_state = normalize_state(state)
-        if norm_state:
-            conditions.append("UPPER(state) = ?")
-            params.append(norm_state)
-        if age_min is not None:
-            conditions.append("age >= ?")
-            params.append(age_min)
-        if age_max is not None:
-            conditions.append("age <= ?")
-            params.append(age_max)
-        where_clause = " AND ".join(conditions) if conditions else "1=1"
-        rows = self._fetch_tuples(f"SELECT COUNT(*) FROM members WHERE {where_clause};", tuple(params))
+        where_clause, params = self._build_cohort_where(
+            state=state, age_min=age_min, age_max=age_max
+        )
+        rows = self.fetch_tuples(f"SELECT COUNT(*) FROM members WHERE {where_clause};", tuple(params))
         return int(rows[0][0]) if rows else 0
 
     def get_cohort_summary(
@@ -562,288 +755,233 @@ class MockDatabase:
             min_risk=min_risk,
             min_aqi=min_aqi,
         )
-        rows, _ = self._fetch_rows(sql, tuple(params))
+        rows = self.fetch_tuples(sql, tuple(params))
         return self.summarize_cohort_records(rows, None, state, age_min, age_max)
+
+    def _fetch_geo_and_members(
+        self, members_sql: str
+    ) -> Tuple[Dict[str, Tuple[Optional[float], Optional[float]]], List[Tuple[Any, ...]]]:
+        """Reads geo_pdi risk/AQI lookup and member tuples atomically under lock."""
+        with self._lock, contextlib.closing(self.conn.cursor()) as cur:
+            cur.row_factory = None
+            cur.execute("SELECT zip, composite_environmental_risk, aqi_pm25 FROM geo_pdi;")
+            geo_map = {z: (risk, aqi) for z, risk, aqi in cur.fetchall()}
+            cur.execute(members_sql)
+            member_rows = cur.fetchall()
+        return geo_map, member_rows
 
     def get_state_aggregates(self) -> List[Dict[str, Any]]:
         """Returns aggregated metrics for all states."""
-        sql = """
-            SELECT
-                state,
-                COUNT(*) as count,
-                AVG(total_cost) as avg_cost,
-                AVG(hcc_score) as mean_hcc,
-                AVG(composite_environmental_risk) as mean_risk,
-                AVG(aqi_pm25) as mean_aqi,
-                AVG(CASE WHEN LOWER(chronic_conditions) LIKE '%copd%' THEN 1.0 ELSE 0.0 END) as copd_rate
-            FROM V_combined
-            GROUP BY state
-            ORDER BY mean_risk DESC;
-        """
-        agg_rows, cols = self._fetch_rows(sql)
-        records = [dict(zip(cols, row)) for row in agg_rows]
-
-        # Batch cost fetch from members (V_combined LEFT JOINs on unique zip PKs preserve row multiplicity)
-        cost_rows = self._fetch_tuples(
-            "SELECT state, total_cost FROM members WHERE total_cost IS NOT NULL;"
+        base_cost = self._resolved_baselines().total_cost
+        geo_map, rows = self._fetch_geo_and_members(
+            "SELECT state, total_cost, hcc_score, chronic_conditions, zip FROM members;"
         )
-        costs_by_state: Dict[Any, List[float]] = defaultdict(list)
-        for state_val, cost_val in cost_rows:
-            costs_by_state[state_val].append(cost_val)
+        st_buckets: Dict[Any, _CohortStats] = defaultdict(_CohortStats)
+        copd_cache: Dict[Optional[str], bool] = {}
 
-        base_cost = float(self.get_baseline_stats_dict().get("total_cost", DEFAULT_BASELINE_STATS["total_cost"]))
-        for r in records:
-            st_costs = costs_by_state.get(r["state"])
-            r["median_cost"] = round(float(median(st_costs)), 2) if st_costs else 0.0
-            r["mean_hcc"] = _round_or_zero(r["mean_hcc"], 2)
-            r["mean_risk"] = _round_or_zero(r["mean_risk"], 2)
-            r["mean_aqi"] = _round_or_zero(r["mean_aqi"], 1)
-            r["copd_rate"] = _round_or_zero(r["copd_rate"], 3)
-            r["unpriced_gap"] = round(max(0.0, r["median_cost"] - base_cost), 2)
-        return records
+        for state, total_cost, hcc_score, chronic, zip_code in rows:
+            bucket = st_buckets[state]
+            bucket.count += 1
+            if total_cost is not None:
+                bucket.costs.append(total_cost)
+            if hcc_score is not None:
+                bucket.hcc_sum += hcc_score
+                bucket.hcc_cnt += 1
+            geo = geo_map.get(zip_code)
+            if geo is not None:
+                comp_risk, aqi_pm25 = geo
+                if comp_risk is not None:
+                    bucket.risk_sum += comp_risk
+                    bucket.risk_cnt += 1
+                if aqi_pm25 is not None:
+                    bucket.aqi_sum += aqi_pm25
+                    bucket.aqi_cnt += 1
+            has_copd = copd_cache.get(chronic)
+            if has_copd is None:
+                has_copd = "copd" in (chronic or "").lower()
+                copd_cache[chronic] = has_copd
+            if has_copd:
+                bucket.copd_cnt += 1
+
+        ordered_states = sorted(
+            st_buckets.items(), key=lambda item: item[1].risk_sort_key, reverse=True
+        )
+        return [bucket.to_state_aggregate(st_key, base_cost) for st_key, bucket in ordered_states]
+
+    @staticmethod
+    def _classify_conditions(chronic: Optional[str]) -> Tuple[int, bool]:
+        """Returns (condition_bitmask, has_copd) for a chronic_conditions string."""
+        cond_raw = (chronic or "").lower()
+        has_copd = "copd" in cond_raw
+        cond_mask = (
+            (COND_BIT_COPD if has_copd else 0)
+            | (COND_BIT_DIABETES if "diabetes" in cond_raw else 0)
+            | (COND_BIT_HYPERTENSION if "hypertension" in cond_raw else 0)
+        )
+        return cond_mask, has_copd
+
+    @staticmethod
+    def _pack_compact_member(
+        state_idx: Dict[str, int],
+        state: Optional[str],
+        age: Optional[int],
+        cond_mask: int,
+        total_cost: Optional[float],
+        hcc_score: Optional[float],
+        comp_risk: Optional[float],
+        aqi_pm25: Optional[float],
+        zip_code: Optional[str],
+    ) -> List[Any]:
+        """Packs a member record into the 8-element compact Canvas tuple layout."""
+        return [
+            state_idx.get(state, -1) if state is not None else -1,
+            int(age) if age is not None else 0,
+            cond_mask,
+            round(total_cost, 2) if total_cost is not None else 0.0,
+            round(hcc_score, 2) if hcc_score is not None else 0.0,
+            round(comp_risk, 3) if comp_risk is not None else 0.0,
+            round(aqi_pm25, 1) if aqi_pm25 is not None else 0.0,
+            zip_code or "",
+        ]
 
     def get_compact_members(self) -> Dict[str, Any]:
         """Returns compact member tuples for client-side Canvas filtering and chart updates."""
-        rows = self._fetch_tuples(
-            """
-            SELECT state, age, chronic_conditions, total_cost, hcc_score,
-                   composite_environmental_risk, aqi_pm25, zip
-            FROM V_combined;
-            """
+        geo_map, rows = self._fetch_geo_and_members(
+            "SELECT state, age, chronic_conditions, total_cost, hcc_score, zip FROM members;"
         )
-        states = sorted({state for state, *_ in rows if state})
+        states = sorted({r[0] for r in rows if r[0]})
         state_idx = {st: i for i, st in enumerate(states)}
-        compact = []
-        for state, age, chronic, total_cost, hcc_score, comp_risk, aqi_pm25, zip_code in rows:
-            cond_raw = (chronic or "").lower()
-            cond_mask = (
-                (COND_BIT_COPD if "copd" in cond_raw else 0)
-                | (COND_BIT_DIABETES if "diabetes" in cond_raw else 0)
-                | (COND_BIT_HYPERTENSION if "hypertension" in cond_raw else 0)
+        cond_cache: Dict[Optional[str], Tuple[int, bool]] = {}
+        compact_rows: List[List[Any]] = []
+
+        for state, age, chronic, total_cost, hcc_score, zip_code in rows:
+            cond_entry = cond_cache.get(chronic)
+            if cond_entry is None:
+                cond_entry = self._classify_conditions(chronic)
+                cond_cache[chronic] = cond_entry
+            geo = geo_map.get(zip_code)
+            comp_risk, aqi_pm25 = geo if geo is not None else (None, None)
+            compact_rows.append(
+                self._pack_compact_member(
+                    state_idx, state, age, cond_entry[0], total_cost, hcc_score, comp_risk, aqi_pm25, zip_code
+                )
             )
-            compact.append([
-                state_idx.get(state, -1),
-                int(age) if age is not None else 0,
-                cond_mask,
-                _round_or_zero(total_cost, 2),
-                _round_or_zero(hcc_score, 2),
-                _round_or_zero(comp_risk, 3),
-                _round_or_zero(aqi_pm25, 1),
-                zip_code or "",
-            ])
-        return {"states": states, "rows": compact}
+        return {"states": states, "rows": compact_rows}
 
     def get_canvas_snapshot(self) -> Dict[str, Any]:
-        """Computes all Canvas context aggregates in a single V_combined scan."""
-        baseline = self.get_baseline_stats_dict()
-        base_cost = float(baseline.get("total_cost", DEFAULT_BASELINE_STATS["total_cost"]))
-        base_hcc = float(baseline.get("hcc_score", DEFAULT_BASELINE_STATS["hcc_score"]))
-        base_copd = float(baseline.get("copd_prevalence", DEFAULT_BASELINE_STATS["copd_prevalence"]))
-        base_risk = float(baseline.get("composite_risk", DEFAULT_BASELINE_STATS["composite_risk"]))
-
-        rows = self._fetch_tuples(
-            """
-            SELECT state, age, chronic_conditions, total_cost, hcc_score,
-                   composite_environmental_risk, aqi_pm25, zip
-            FROM V_combined;
-            """
+        """Computes all Canvas context aggregates in a single members scan with in-memory geo lookup."""
+        baselines = self._resolved_baselines()
+        geo_map, rows = self._fetch_geo_and_members(
+            "SELECT state, age, chronic_conditions, total_cost, hcc_score, zip FROM members;"
         )
-        states = sorted({state for state, *_ in rows if state})
+        states = sorted({r[0] for r in rows if r[0]})
         state_idx = {st: i for i, st in enumerate(states)}
 
         compact_rows: List[List[Any]] = []
-        all_costs: List[float] = []
+        all_stats = _CohortStats()
+        fl_zips: Counter = Counter()
+        fl_stats = _CohortStats(zips=fl_zips)
+        st_buckets: Dict[Any, _CohortStats] = defaultdict(_CohortStats)
+        age_costs_buckets: List[List[float]] = [[] for _ in AGE_BRACKETS]
+        cond_cache: Dict[Optional[str], Tuple[int, bool]] = {}
+
+        all_costs = all_stats.costs
+        fl_costs = fl_stats.costs
         all_hcc_sum = all_risk_sum = all_aqi_sum = 0.0
         all_hcc_cnt = all_risk_cnt = all_aqi_cnt = all_copd_cnt = 0
 
-        fl_n = 0
-        fl_costs: List[float] = []
-        fl_hcc_sum = fl_risk_sum = fl_aqi_sum = 0.0
-        fl_hcc_cnt = fl_risk_cnt = fl_aqi_cnt = fl_copd_cnt = 0
-        fl_zips: Counter = Counter()
+        for state, age, chronic, total_cost, hcc_score, zip_code in rows:
+            cond_entry = cond_cache.get(chronic)
+            if cond_entry is None:
+                cond_entry = self._classify_conditions(chronic)
+                cond_cache[chronic] = cond_entry
+            cond_mask, has_copd = cond_entry
 
-        st_buckets: Dict[Any, List[Any]] = {}
-        num_brackets = len(AGE_BRACKETS)
-        age_costs_buckets: List[List[float]] = [[] for _ in range(num_brackets)]
-        age_hcc_sums = [0.0] * num_brackets
-        age_hcc_cnts = [0] * num_brackets
+            geo = geo_map.get(zip_code)
+            if geo is not None:
+                comp_risk, aqi_pm25 = geo
+            else:
+                comp_risk = aqi_pm25 = None
 
-        for state, age, chronic, total_cost, hcc_score, comp_risk, aqi_pm25, zip_code in rows:
-            cond_raw = (chronic or "").lower()
-            has_copd = "copd" in cond_raw
-            cond_mask = (
-                (COND_BIT_COPD if has_copd else 0)
-                | (COND_BIT_DIABETES if "diabetes" in cond_raw else 0)
-                | (COND_BIT_HYPERTENSION if "hypertension" in cond_raw else 0)
+            compact_rows.append(
+                self._pack_compact_member(
+                    state_idx, state, age, cond_mask, total_cost, hcc_score, comp_risk, aqi_pm25, zip_code
+                )
             )
-            compact_rows.append([
-                state_idx.get(state, -1),
-                int(age) if age is not None else 0,
-                cond_mask,
-                _round_or_zero(total_cost, 2),
-                _round_or_zero(hcc_score, 2),
-                _round_or_zero(comp_risk, 3),
-                _round_or_zero(aqi_pm25, 1),
-                zip_code or "",
-            ])
 
-            # Per-state bucket: [count, costs, hcc_sum, hcc_cnt, risk_sum, risk_cnt, aqi_sum, aqi_cnt, copd_cnt]
-            bucket = st_buckets.get(state)
-            if bucket is None:
-                bucket = [0, [], 0.0, 0, 0.0, 0, 0.0, 0, 0]
-                st_buckets[state] = bucket
-            bucket[0] += 1
-
+            bucket = st_buckets[state]
+            bucket.count += 1
             if total_cost is not None:
                 all_costs.append(total_cost)
-                bucket[1].append(total_cost)
+                bucket.costs.append(total_cost)
             if hcc_score is not None:
                 all_hcc_sum += hcc_score
                 all_hcc_cnt += 1
-                bucket[2] += hcc_score
-                bucket[3] += 1
+                bucket.hcc_sum += hcc_score
+                bucket.hcc_cnt += 1
             if comp_risk is not None:
                 all_risk_sum += comp_risk
                 all_risk_cnt += 1
-                bucket[4] += comp_risk
-                bucket[5] += 1
+                bucket.risk_sum += comp_risk
+                bucket.risk_cnt += 1
             if aqi_pm25 is not None:
                 all_aqi_sum += aqi_pm25
                 all_aqi_cnt += 1
-                bucket[6] += aqi_pm25
-                bucket[7] += 1
+                bucket.aqi_sum += aqi_pm25
+                bucket.aqi_cnt += 1
             if has_copd:
                 all_copd_cnt += 1
-                bucket[8] += 1
+                bucket.copd_cnt += 1
 
-            if age is not None and _AGE_MIN_BOUND <= age <= _AGE_MAX_BOUND:
-                b_idx = bisect.bisect_left(_AGE_UPPER_BOUNDS, age)
-                if total_cost is not None:
-                    age_costs_buckets[b_idx].append(total_cost)
-                if hcc_score is not None:
-                    age_hcc_sums[b_idx] += hcc_score
-                    age_hcc_cnts[b_idx] += 1
+            if age is not None:
+                if _AGE_MIN_BOUND <= age <= _AGE_MAX_BOUND and total_cost is not None:
+                    age_costs_buckets[bisect.bisect_left(_AGE_UPPER_BOUNDS, age)].append(total_cost)
+                if 40 <= age <= 50 and state and (state == "FL" or state.upper() == "FL"):
+                    fl_stats.count += 1
+                    if total_cost is not None:
+                        fl_costs.append(total_cost)
+                    if hcc_score is not None:
+                        fl_stats.hcc_sum += hcc_score
+                        fl_stats.hcc_cnt += 1
+                    if comp_risk is not None:
+                        fl_stats.risk_sum += comp_risk
+                        fl_stats.risk_cnt += 1
+                    if aqi_pm25 is not None:
+                        fl_stats.aqi_sum += aqi_pm25
+                        fl_stats.aqi_cnt += 1
+                    if has_copd:
+                        fl_stats.copd_cnt += 1
+                    if zip_code:
+                        fl_zips[zip_code] += 1
 
-            if state and state.upper() == "FL" and age is not None and 40 <= age <= 50:
-                fl_n += 1
-                if total_cost is not None:
-                    fl_costs.append(total_cost)
-                if hcc_score is not None:
-                    fl_hcc_sum += hcc_score
-                    fl_hcc_cnt += 1
-                if comp_risk is not None:
-                    fl_risk_sum += comp_risk
-                    fl_risk_cnt += 1
-                if aqi_pm25 is not None:
-                    fl_aqi_sum += aqi_pm25
-                    fl_aqi_cnt += 1
-                if has_copd:
-                    fl_copd_cnt += 1
-                if zip_code:
-                    fl_zips[zip_code] += 1
+        all_stats.count = len(rows)
+        all_stats.hcc_sum = all_hcc_sum
+        all_stats.hcc_cnt = all_hcc_cnt
+        all_stats.risk_sum = all_risk_sum
+        all_stats.risk_cnt = all_risk_cnt
+        all_stats.aqi_sum = all_aqi_sum
+        all_stats.aqi_cnt = all_aqi_cnt
+        all_stats.copd_cnt = all_copd_cnt
 
-        state_agg_pairs: List[Tuple[float, Dict[str, Any]]] = []
-        for st_key, (cnt, st_costs, h_sum, h_cnt, r_sum, r_cnt, a_sum, a_cnt, c_cnt) in st_buckets.items():
-            raw_risk = (r_sum / r_cnt) if r_cnt else -1.0
-            med_cost = round(float(median(st_costs)), 2) if st_costs else 0.0
-            state_agg_pairs.append((
-                raw_risk,
-                {
-                    "state": st_key,
-                    "count": cnt,
-                    "median_cost": med_cost,
-                    "mean_hcc": round(h_sum / h_cnt, 2) if h_cnt else 0.0,
-                    "mean_risk": round(r_sum / r_cnt, 2) if r_cnt else 0.0,
-                    "mean_aqi": round(a_sum / a_cnt, 1) if a_cnt else 0.0,
-                    "copd_rate": round(c_cnt / cnt, 3) if cnt else 0.0,
-                    "unpriced_gap": round(max(0.0, med_cost - base_cost), 2),
-                },
-            ))
-        state_agg_pairs.sort(key=lambda item: item[0], reverse=True)
-        state_aggs = [item[1] for item in state_agg_pairs]
-
-        def _build_summary(
-            st_label: str,
-            age_min_val: Optional[int],
-            age_max_val: Optional[int],
-            n: int,
-            costs_list: List[float],
-            h_sum: float,
-            h_cnt: int,
-            r_sum: float,
-            r_cnt: int,
-            a_sum: float,
-            a_cnt: int,
-            c_cnt: int,
-            zips_counter: Optional[Counter],
-        ) -> Dict[str, Any]:
-            if not n:
-                return {
-                    "cohort_n": 0,
-                    "state": st_label,
-                    "age_min": age_min_val,
-                    "age_max": age_max_val,
-                    "median_cost": 0.0,
-                    "mean_hcc": 0.0,
-                    "copd_prevalence": 0.0,
-                    "composite_risk": 0.0,
-                    "mean_aqi": 0.0,
-                    "baseline_cost": base_cost,
-                    "baseline_hcc": base_hcc,
-                    "baseline_copd": base_copd,
-                    "baseline_risk": base_risk,
-                    "cost_delta_pct": 0.0,
-                    "hcc_delta_pct": 0.0,
-                    "copd_delta_pct": 0.0,
-                    "risk_delta_pct": 0.0,
-                    "unpriced_liability": 0.0,
-                    "top_zips": [],
-                }
-            med = float(median(costs_list)) if costs_list else 0.0
-            mhcc = (h_sum / h_cnt) if h_cnt else 0.0
-            cprev = c_cnt / n
-            mrisk = (r_sum / r_cnt) if r_cnt else 0.0
-            maqi = (a_sum / a_cnt) if a_cnt else 0.0
-            return {
-                "cohort_n": n,
-                "state": st_label,
-                "age_min": age_min_val,
-                "age_max": age_max_val,
-                "median_cost": round(med, 2),
-                "mean_hcc": round(mhcc, 2),
-                "copd_prevalence": round(cprev, 3),
-                "composite_risk": round(mrisk, 2),
-                "mean_aqi": round(maqi, 1),
-                "baseline_cost": base_cost,
-                "baseline_hcc": base_hcc,
-                "baseline_copd": base_copd,
-                "baseline_risk": base_risk,
-                "cost_delta_pct": _pct_delta(med, base_cost),
-                "hcc_delta_pct": _pct_delta(mhcc, base_hcc),
-                "copd_delta_pct": _pct_delta(cprev, base_copd),
-                "risk_delta_pct": _pct_delta(mrisk, base_risk),
-                "unpriced_liability": round(max(0.0, med - base_cost), 2),
-                "top_zips": [z for z, _ in zips_counter.most_common(2)] if zips_counter else [],
-            }
-
-        all_summary = _build_summary(
-            "ALL", None, None, len(rows), all_costs,
-            all_hcc_sum, all_hcc_cnt, all_risk_sum, all_risk_cnt,
-            all_aqi_sum, all_aqi_cnt, all_copd_cnt, None,
+        ordered_states = sorted(
+            st_buckets.items(), key=lambda item: item[1].risk_sort_key, reverse=True
         )
-        fl_summary = _build_summary(
-            "FL", 40, 50, fl_n, fl_costs,
-            fl_hcc_sum, fl_hcc_cnt, fl_risk_sum, fl_risk_cnt,
-            fl_aqi_sum, fl_aqi_cnt, fl_copd_cnt, fl_zips,
-        )
-        base_age_costs, _ = _summarize_age_buckets(age_costs_buckets, age_hcc_sums, age_hcc_cnts)
+        state_aggs = [
+            bucket.to_state_aggregate(st_key, baselines.total_cost) for st_key, bucket in ordered_states
+        ]
+        all_summary = all_stats.to_summary("ALL", None, None, baselines)
+        fl_summary = fl_stats.to_summary("FL", 40, 50, baselines)
+        base_age_costs = [
+            round(float(median(bucket)), 2) if bucket else 0.0
+            for bucket in age_costs_buckets
+        ]
 
         return {
             "baseline": {
-                "total_cost": base_cost,
-                "hcc_score": base_hcc,
-                "copd_prevalence": base_copd,
-                "composite_risk": base_risk,
+                "total_cost": baselines.total_cost,
+                "hcc_score": baselines.hcc_score,
+                "copd_prevalence": baselines.copd_prevalence,
+                "composite_risk": baselines.composite_risk,
             },
             "state_aggs": state_aggs,
             "all_summary": all_summary,
@@ -875,45 +1013,25 @@ class MockDatabase:
         """Returns cost and HCC metrics segmented across age brackets."""
         st_filter = normalize_state(state)
         num_brackets = len(AGE_BRACKETS)
-        base_costs_buckets: List[List[float]] = [[] for _ in range(num_brackets)]
-        base_hcc_sums = [0.0] * num_brackets
-        base_hcc_cnts = [0] * num_brackets
+        base_stats = _AgeBracketStats(num_brackets)
+        cohort_stats = _AgeBracketStats(num_brackets) if st_filter else None
 
-        cohort_costs_buckets: Optional[List[List[float]]] = (
-            [[] for _ in range(num_brackets)] if st_filter else None
-        )
-        cohort_hcc_sums = [0.0] * num_brackets
-        cohort_hcc_cnts = [0] * num_brackets
-
-        rows = self._fetch_tuples(
+        rows = self.fetch_tuples(
             "SELECT UPPER(state), age, total_cost, hcc_score FROM members WHERE age BETWEEN ? AND ?;",
             (_AGE_MIN_BOUND, _AGE_MAX_BOUND),
         )
         for st_upper, age, cost, hcc in rows:
             idx = bisect.bisect_left(_AGE_UPPER_BOUNDS, age)
-            if cost is not None:
-                base_costs_buckets[idx].append(cost)
-            if hcc is not None:
-                base_hcc_sums[idx] += hcc
-                base_hcc_cnts[idx] += 1
+            base_stats.add(idx, cost, hcc)
+            if cohort_stats is not None and st_upper == st_filter:
+                cohort_stats.add(idx, cost, hcc)
 
-            if cohort_costs_buckets is not None and st_upper == st_filter:
-                if cost is not None:
-                    cohort_costs_buckets[idx].append(cost)
-                if hcc is not None:
-                    cohort_hcc_sums[idx] += hcc
-                    cohort_hcc_cnts[idx] += 1
-
-        baseline_costs, baseline_hccs = _summarize_age_buckets(
-            base_costs_buckets, base_hcc_sums, base_hcc_cnts
-        )
-        if cohort_costs_buckets is None:
+        baseline_costs, baseline_hccs = base_stats.summarize()
+        if cohort_stats is None:
             cohort_costs = list(baseline_costs)
             cohort_hccs = list(baseline_hccs)
         else:
-            cohort_costs, cohort_hccs = _summarize_age_buckets(
-                cohort_costs_buckets, cohort_hcc_sums, cohort_hcc_cnts
-            )
+            cohort_costs, cohort_hccs = cohort_stats.summarize()
 
         return {
             "brackets": [label for label, _, _ in AGE_BRACKETS],
